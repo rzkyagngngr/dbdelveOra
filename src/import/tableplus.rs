@@ -401,6 +401,9 @@ fn target(driver: &str) -> Result<Target, String> {
             &[SslMode::Prefer],
         )),
         "snowflake" => Err("DBDelve's Snowflake signs in with a key file only".into()),
+        // Only plaintext modes: the beta driver has no TLS surface yet, so a
+        // stronger mode would be refused at connect (src/db/oracle.rs).
+        "oracle" => Ok(Target::Server(super::oracle, &[SslMode::Prefer])),
         // Only the first entry of its dropdown is known, so any other comes in
         // as verify-full rather than as something it may be stronger than.
         _ if lowered.contains("sqlserver") || lowered.contains("sql server") => Ok(Target::Server(
@@ -986,7 +989,7 @@ mod tests {
             engine("Snowflake"),
             Err("DBDelve's Snowflake signs in with a key file only".into())
         );
-        assert_eq!(engine("Oracle"), Err("Oracle isn't supported".into()));
+        assert_eq!(engine("Oracle"), Ok(Engine::Oracle));
         assert_eq!(engine("ClickHouse"), Ok(Engine::ClickHouse));
         assert_eq!(engine("Vertica"), Err("Vertica isn't supported".into()));
     }

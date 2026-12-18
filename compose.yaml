@@ -180,6 +180,38 @@ services:
       retries: 90
       start_period: 120s
 
+  # Oracle Database 23ai Free, as the gvenzl image packages it: the slim
+  # faststart variant starts in tens of seconds rather than minutes. The
+  # service a profile names is FREEPDB1, the pluggable database the image
+  # creates; APP_USER is a plain user beside SYS, since connecting as SYS is
+  # nothing a dev database should teach.
+  oracle:
+    # Behind a profile, as Db2 is: two gigabytes nobody building the other
+    # engines should pull unasked. `docker compose --profile oracle up`.
+    profiles: [oracle]
+    image: gvenzl/oracle-free:23-slim-faststart
+    environment:
+      ORACLE_PASSWORD: dbdelve
+      APP_USER: dbdelve
+      APP_USER_PASSWORD: dbdelve
+    ports:
+      - "${DBDELVE_ORACLE_PORT:-51521}:1521"
+    volumes:
+      - dbdelve-oracle-data:/opt/oracle/oradata
+      # Initdb runs this only on a fresh volume; by hand it is
+      # `docker exec -i dbdelve-oracle-1 sqlplus -s dbdelve/dbdelve@//localhost:1521/FREEPDB1 < dev/oracle/seed.sql`.
+      - ./dev/oracle/seed.sql:/container-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      # Healthy is the seed landed, not only the database open: initdb runs
+      # the seed after the image's own setup answers, and the tests read the
+      # seed's tables. The query fails while the user or the table is not
+      # there yet, which is the wait.
+      test: ["CMD-SHELL", "healthcheck.sh && printf 'WHENEVER SQLERROR EXIT FAILURE\nSELECT 1 FROM dbdelve.conformance WHERE rownum = 1;\n' | sqlplus -s dbdelve/dbdelve@//localhost:1521/FREEPDB1 >/dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 120
+      start_period: 120s
+
   # Dev SSH bastions for the tunnel feature: `bastion` is reachable from the
   # host, `bastion2` only through it (no published port), so a tunnel through
   # either can be exercised against `postgres`/`mysql`/`mssql` by name. Regular
@@ -237,3 +269,4 @@ volumes:
   dbdelve-mongo-data:
   dbdelve-clickhouse-data:
   dbdelve-db2-data:
+  dbdelve-oracle-data:

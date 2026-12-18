@@ -192,6 +192,31 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (profile, database) catalog). Exporting every row of a bound tab's result is
   refused with a sentence (`Workspace::refetch`): that re-read runs on the
   profile's own session, which is another database's.
+- **A routine tab is an editor, not a read-only definition.** It opens on the
+  server's own `CREATE OR REPLACE` — on Oracle read lazily when the tab is
+  first visited (`Workspace::load_routine_definition`), because the catalog
+  carries names only: one `DBMS_METADATA` round trip per object would keep a
+  schema of a thousand procedures loading for minutes, and where metadata is
+  refused the text comes from `ALL_SOURCE` instead (`oracle::source_text`),
+  which answers whatever the user can reach. Other engines carry definitions
+  in the catalog itself
+  (`ObjectBody::Routine(RoutineTab)`, the editor constructed once when the tab
+  opens), with a Compile action that sends the buffer's statements in order:
+  the text is the user's own, so nothing is rewritten and the click stands as
+  the confirmation a destructive verdict would ask for. Status and errors are
+  read back from the server after the run (`Connection::compile_errors`, an
+  empty answer on the engines that record neither), and an error click jumps
+  the editor to its line (`compile_error_offset`, counting a package body's
+  lines from its own start past the spec's). F4 (`GoToDefinition`) opens the
+  object the cursor's word names, from either a query tab's buffer or the
+  routine editor (`object_name_at` reads the word and an optional one-dot
+  qualifier, quoted names keeping their case; the connection's own schema is
+  tried first, then every schema, as the server resolves an unqualified name).
+  A procedure or function tab also carries Run (`Workspace::run_routine`,
+  where `Target::runs_routines`): a dialog gathers the `IN`/`IN OUT`
+  parameters as text and shows what the run hands back, executed as one
+  anonymous block the user asked for by clicking — like Compile, the click
+  is the act, so no mode upgrade is asked for what the routine itself does.
 - **An object tab carries its database** (`ObjectTab::database`, stored as
   `StoredObject.database`, absent for the connection's own). Clicking a table
   under another database in the connections tree opens it through the catalog

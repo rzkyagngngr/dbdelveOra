@@ -1918,6 +1918,9 @@ fn routine_kind_name(kind: RoutineKind) -> &'static str {
     match kind {
         RoutineKind::Function => "function",
         RoutineKind::Procedure => "procedure",
+        RoutineKind::Package => "package",
+        RoutineKind::Trigger => "trigger",
+        RoutineKind::Job => "job",
     }
 }
 

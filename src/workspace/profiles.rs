@@ -825,6 +825,7 @@ impl Workspace {
             | ConnectionConfig::SqlServer(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
+            | ConnectionConfig::Oracle(crate::db::OracleConfig { server, .. })
             | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
                 let mut fields = vec![
                     (&form.name, name.clone()),
@@ -858,6 +859,10 @@ impl Workspace {
             // `from_url` refuses the scheme, so no URL arrives as one.
             ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
         };
+        let oracle = match &config {
+            ConnectionConfig::Oracle(oracle) => Some(oracle),
+            _ => None,
+        };
         let mongo = match &config {
             ConnectionConfig::MongoDb(mongo) => Some(mongo),
             _ => None,
@@ -886,6 +891,7 @@ impl Workspace {
         let sslmode = config.server().map(|server| server.sslmode);
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
+        let sid = oracle.is_some_and(|oracle| oracle.sid);
         if let Some(form) = &mut self.form {
             // Only a URL that replaced the Options they belong to.
             if mongo.is_some() {
@@ -895,6 +901,7 @@ impl Workspace {
             // pasted into, and `set_target` hands focus on.
             form.set_target(crate::db::Target::built_in(engine));
             form.srv = srv;
+            form.sid = sid;
             if has_server {
                 form.auto_host = None;
             }
@@ -3962,6 +3969,16 @@ impl Workspace {
                 editor.lsp_mut().completion_provider = provider.clone();
             });
         }
+        // The routine editors complete from the same catalog: a procedure's
+        // body names the schema's tables, views and other routines as often
+        // as a query does.
+        for tab in &session.objects {
+            if let ObjectBody::Routine(routine_tab) = &tab.body {
+                routine_tab.editor.update(cx, |editor, _| {
+                    editor.lsp_mut().completion_provider = provider.clone();
+                });
+            }
+        }
         // And every raw filter bar, which completes from the same catalog.
         for tab in &session.objects {
             let ObjectBody::Relation { filters, .. } = &tab.body else {
@@ -4543,6 +4560,7 @@ fn stored_config(
         | Engine::MariaDb
         | Engine::SqlServer
         | Engine::ClickHouse
+        | Engine::Oracle
         | Engine::MongoDb
         | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
@@ -4576,6 +4594,10 @@ fn stored_config(
                 Engine::MySql => ConnectionConfig::MySql(server),
                 Engine::MariaDb => ConnectionConfig::MariaDb(server),
                 Engine::SqlServer => ConnectionConfig::SqlServer(server),
+                Engine::Oracle => ConnectionConfig::Oracle(crate::db::OracleConfig {
+                    server,
+                    sid: stored.sid.unwrap_or_default(),
+                }),
                 Engine::ClickHouse => ConnectionConfig::ClickHouse(server),
                 Engine::Redis => ConnectionConfig::Redis(server),
                 Engine::MongoDb => ConnectionConfig::MongoDb(crate::db::MongoConfig {

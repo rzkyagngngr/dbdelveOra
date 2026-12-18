@@ -24,6 +24,7 @@ mod map_view;
 // Nothing calls it until the MongoDB engine is wired in (phase 1b).
 #[cfg_attr(not(test), allow(dead_code))]
 mod mql;
+mod occurrences;
 mod palette;
 mod prompt;
 mod redis_cmd;

@@ -388,6 +388,19 @@ impl Target {
         self.abilities().copies_ddl
     }
 
+    /// Whether a routine can be run with its inputs gathered and its outputs
+    /// shown ([`super::Connection::execute_routine`]). Oracle only so far, and
+    /// only through its own driver.
+    pub fn runs_routines(self) -> bool {
+        matches!(self.engine, Engine::Oracle) && matches!(self.driver, Driver::BuiltIn)
+    }
+
+    /// Whether a routine tab on this target can run under the debugger:
+    /// Oracle's probe is the only one implemented.
+    pub fn debugs_routines(&self) -> bool {
+        matches!(self.engine, Engine::Oracle)
+    }
+
     /// Whether a schema exports as one file of SQL, and how its DDL names its
     /// tables and replay their foreign keys (see [`SchemaExport`]).
     pub fn exports_schema(self) -> Option<SchemaExport> {
@@ -499,6 +512,9 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         Engine::MongoDb => message == "Cancelled.",
         Engine::Redis => message == redis::CANCELLED,
         Engine::ClickHouse => message == clickhouse::CANCELLED,
+        // Oracle's driver cannot cancel at all, so no message of the server's
+        // ever means one: the statement the cancel was for is still running.
+        Engine::Oracle => false,
         // Nothing built in reaches it.
         Engine::Generic => false,
     }
@@ -572,6 +588,7 @@ pub fn cancel_cost(
         | Engine::MySql
         | Engine::MariaDb
         | Engine::Snowflake
+        | Engine::Oracle
         | Engine::MongoDb
         | Engine::Generic => None,
     }
@@ -668,6 +685,7 @@ mod tests {
                         | Engine::Sqlite
                         | Engine::DuckDb
                         | Engine::SqlServer
+                        | Engine::Oracle
                 ),
                 "{engine:?}"
             );
@@ -725,6 +743,7 @@ mod tests {
                         | Engine::Sqlite
                         | Engine::DuckDb
                         | Engine::SqlServer
+                        | Engine::Oracle
                         | Engine::MongoDb
                 ),
                 "{engine:?}"
@@ -752,6 +771,7 @@ mod tests {
                         | Engine::MariaDb
                         | Engine::SqlServer
                         | Engine::Redis
+                        | Engine::Oracle
                 ),
                 "{engine:?}"
             );
@@ -941,6 +961,10 @@ mod tests {
                 Engine::Postgres | Engine::SqlServer | Engine::Snowflake | Engine::DuckDb => {
                     Levels::DatabaseThenSchema
                 }
+                // The service is the database and never switches, so the
+                // levels compute Flat; the schemas are still the tree's
+                // grouping, as they are for the engines with a database level.
+                Engine::Oracle => Levels::Flat,
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
                 Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
                 Engine::Sqlite | Engine::Turso | Engine::Generic => Levels::Flat,

@@ -12,7 +12,7 @@ use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde_json::Value;
 
 use super::{
-    Imported, Report, Skipped, client_certificate, mongo, mongo_url, port, root_certificate,
+    Imported, Report, Skipped, client_certificate, mongo, mongo_url, oracle, port, root_certificate,
 };
 use crate::{
     db::{
@@ -199,7 +199,7 @@ fn target(provider: &str, driver: &str) -> Result<Target, String> {
         }
         "sqlserver" | "mssql" => Ok(Target::Server(ConnectionConfig::SqlServer)),
         "snowflake" => Err("DBDelve's Snowflake signs in with a key file only".into()),
-        "oracle" => Err("Oracle isn't supported".into()),
+        "oracle" => Ok(Target::Server(oracle)),
         "generic" => Err(format!("{driver} isn't supported")),
         other => Err(format!("{other} isn't supported")),
     }
@@ -795,10 +795,7 @@ mod tests {
             engine("snowflake", "snowflake"),
             Err("DBDelve's Snowflake signs in with a key file only".into())
         );
-        assert_eq!(
-            engine("oracle", "oracle_thin"),
-            Err("Oracle isn't supported".into())
-        );
+        assert_eq!(engine("oracle", "oracle_thin"), Ok(Engine::Oracle));
         assert_eq!(engine("sqlite", "libsql").ok(), None);
 
         let mut templated = connection("generic", "custom", manual("h", "1", "d"));

@@ -10,6 +10,8 @@ mod agent_read;
 mod agent_workspace;
 mod agent_write;
 mod cleanup;
+mod debug;
+pub(crate) use debug::{DebugPhase, DebugTab};
 mod commands;
 mod diagrams;
 #[cfg(test)]
@@ -36,6 +38,7 @@ mod projects;
 mod queries;
 mod query_move;
 mod result_map;
+mod routine_run;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -594,6 +597,11 @@ pub(crate) struct Workspace {
     /// A Check for Updates still out.
     pub(crate) manual_check: Option<gpui::Task<()>>,
     pub(crate) about: Option<about::AboutDialog>,
+    /// The sessions of the one debug run in flight, app-wide; see
+    /// `debug.rs`. `None` while nothing is being debugged.
+    pub(crate) debug_sessions: Option<debug::DebugSessions>,
+    /// The Run dialog over a routine tab, one at a time like the rest.
+    pub(crate) routine_run: Option<routine_run::RoutineRunDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
     system_color_watch: Option<gpui::Task<()>>,
@@ -840,6 +848,8 @@ impl Workspace {
             update_checks: None,
             manual_check: None,
             about: None,
+            debug_sessions: None,
+            routine_run: None,
             theme_reloads: None,
             system_color_watch: None,
             system_accent: None,
@@ -3247,6 +3257,13 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::show_editor))
             .on_action(cx.listener(Self::select_theme))
+            .on_action(cx.listener(Self::toggle_breakpoint_action))
+            .on_action(cx.listener(Self::debug_step_over_action))
+            .on_action(cx.listener(Self::debug_step_into_action))
+            .on_action(cx.listener(Self::debug_step_out_action))
+            .on_action(cx.listener(Self::debug_resume_action))
+            .on_action(cx.listener(Self::debug_stop_action))
+            .on_action(cx.listener(Self::debug_routine_action))
             .on_action(cx.listener(Self::select_database))
             .on_action(cx.listener(Self::new_query))
             .on_action(cx.listener(Self::next_profile))
@@ -3323,6 +3340,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::close_tab))
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
+                    .on_action(cx.listener(Self::go_to_definition))
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
                     .on_action(cx.listener(Self::toggle_json_results))
@@ -3445,6 +3463,7 @@ impl Render for Workspace {
                             ("agent-approval", self.render_agent_approval(cx)),
                             ("agent-audit", self.render_agent_audit(cx)),
                             ("show-ddl", self.render_show_ddl(cx)),
+                            ("routine-run", self.render_routine_run(window, cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),
                             ("show-grants", self.render_show_grants(window, cx)),
                             ("role-form", self.render_role_form(cx)),

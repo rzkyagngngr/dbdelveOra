@@ -1062,6 +1062,10 @@ impl Profile {
             ConnectionConfig::MongoDb(mongo) => Some(mongo),
             _ => None,
         };
+        let oracle = match &self.config {
+            ConnectionConfig::Oracle(oracle) => Some(oracle),
+            _ => None,
+        };
         let external = match &self.config {
             ConnectionConfig::External(external) => Some(external),
             _ => None,
@@ -1104,6 +1108,7 @@ impl Profile {
             warehouse: snowflake.and_then(|account| account.warehouse.clone()),
             role: snowflake.and_then(|account| account.role.clone()),
             srv: mongo.map(|mongo| mongo.srv),
+            sid: oracle.map(|oracle| oracle.sid),
             options: mongo.map(|mongo| mongo.options.clone()),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
             aws_profile: mongo
@@ -1430,6 +1435,10 @@ pub(crate) struct Session {
     /// issued for its tab is dropped.
     pub(crate) structure_requests: HashMap<u64, u64>,
     pub(crate) last_structure_request: u64,
+    /// The routine tabs whose definition read is in flight, by tab id. A
+    /// completion takes itself out; a failed one then answers the next visit
+    /// with another try, as a structure read's does.
+    pub(crate) definition_requests: std::collections::HashSet<u64>,
 }
 
 pub(crate) struct ParkedRefresh {
@@ -2021,6 +2030,7 @@ impl Session {
             stale_edit: None,
             structure_requests: HashMap::new(),
             last_structure_request: 0,
+            definition_requests: std::collections::HashSet::new(),
         }
     }
 
@@ -5001,7 +5011,7 @@ pub(crate) enum ObjectBody {
         /// A filter edited since names no tab, and Data falls back to any.
         origin: Option<String>,
     },
-    Routine(Routine),
+    Routine(RoutineTab),
     /// A schema's ER diagram. One per schema: the table in focus and where
     /// the cards are are the view's state, not the tab's identity.
     Diagram {
@@ -5025,6 +5035,51 @@ pub(crate) enum ObjectBody {
         /// while the tab is ([`crate::workspace::RolesSide`]).
         side: std::sync::Arc<crate::workspace::RolesSide>,
     },
+}
+
+/// What a routine object tab shows and edits: the catalog's routine, its
+/// definition in an editor of its own, and what the last compile of that
+/// text answered. The editor opens on the server's own `CREATE OR REPLACE`
+/// text and the compile runs what the editor holds, never the text the
+/// catalog read: editing is the point of the surface.
+pub(crate) struct RoutineTab {
+    pub routine: Routine,
+    pub editor: Entity<EditorState>,
+    /// The compile in flight, or what the last one answered. `Idle` until
+    /// the first: opening a tab compiles nothing.
+    pub compile: CompileState,
+    /// The object's `STATUS` in `ALL_OBJECTS` as the compile's re-read found
+    /// it, with the compile errors the server recorded against it. `None`
+    /// before the first compile and for a kind the dictionary has no status
+    /// for (a job is not a compilation unit).
+    pub status: Option<(String, Vec<CompileError>)>,
+    /// The debugging of this routine: breakpoints and where the run is.
+    pub debug: crate::workspace::DebugTab,
+}
+
+/// How far a compile asked of the server got. A compile is not a query: its
+/// rows are the statements run and its failure the first one the server
+/// refused, and what matters after is in `ALL_ERRORS`, read back onto the
+/// tab's `status`.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum CompileState {
+    #[default]
+    Idle,
+    Running,
+    Compiled,
+    Failed(String),
+}
+
+/// One row of `ALL_ERRORS`: where in the unit the server stopped, and what it
+/// said. `line` counts from the unit's own first line, which is why the tab
+/// keeps the unit boundaries the text was split at: a package body's line
+/// numbers mean nothing without the spec's length before them.
+#[derive(Clone, Debug)]
+pub(crate) struct CompileError {
+    pub unit: String,
+    pub line: u32,
+    pub position: u32,
+    pub text: String,
 }
 
 /// A relation's row count, each state carrying the filter it was asked under so
@@ -6160,6 +6215,9 @@ mod tests {
                 members: vec![
                     entry(None, None, Some("table")),
                     entry(None, None, Some("view")),
+                    // A trigger reads back now that Oracle lists them; what
+                    // cannot be read is a kind no engine spells.
+                    entry(None, None, Some("bogus")),
                     entry(None, None, Some("trigger")),
                     entry(Some("daily"), None, None),
                 ],
@@ -6179,9 +6237,9 @@ mod tests {
 
         assert_eq!(shortcuts.folders.len(), 1);
         let held = &shortcuts.folders[0].members;
-        // A table and a view of one name are two objects.
-        assert_eq!(held.len(), 3, "{held:?}");
-        assert_eq!(held[2], Member::Query("daily".into()));
+        // A table and a view of one name are two objects, the trigger a third.
+        assert_eq!(held.len(), 4, "{held:?}");
+        assert_eq!(held[3], Member::Query("daily".into()));
         assert_eq!(
             shortcuts.pins,
             [

@@ -31,7 +31,7 @@ use gpui_base::{
 };
 use gpui_component::{
     ActiveTheme, Disableable, ElementExt, FocusableExt, IconName, RopeExt, Sizable, ThemeStyled,
-    button::Button,
+    button::{Button, ButtonVariants},
     highlighter::{HighlightTheme, SyntaxHighlighter},
     input::{
         self, Editor, EditorMode, EditorState, Input, InputModeKind, InputState, Rope, Textarea,
@@ -313,6 +313,7 @@ fn render_editor_surface(
 
     // The editor is the prompt, one tone behind its results -- and one step
     // more transparent, since it is also one step further from the data.
+    crate::occurrences::sync_occurrences(editor, t.accent, cx);
     let buffer = completion_target(editor)
         .capture_action(copy_editor_selection::<input::Copy>(editor))
         .capture_action(copy_editor_selection::<input::Cut>(editor))
@@ -1142,7 +1143,7 @@ fn render_object(
         ..
     } = &tab.body
     else {
-        return render_routine(tab, &scope, bottom_corners, cx);
+        return render_routine(engine, target, tab, &scope, bottom_corners, cx);
     };
 
     let tab_id = tab.id;
@@ -1604,21 +1605,308 @@ fn render_new_row_panel(
         .into_any_element()
 }
 
+/// The byte offset of a compile error in the routine's editor text. The
+/// server counts lines within the compilation unit it was given, so the
+/// unit's own boundaries in the editor are the frame: a package body's line
+/// numbers start at the body's own `CREATE`, after the `/` that ended the
+/// spec. `position` is the column in the line, one-based as the server
+/// counts it. Units are matched by order -- the spec is the first statement,
+/// the body the second -- since that is the order the compile sends them.
+pub(crate) fn compile_error_offset(
+    engine: crate::db::Engine,
+    text: &str,
+    kind: RoutineKind,
+    unit: &str,
+    line: u32,
+    position: u32,
+) -> Option<usize> {
+    let buffer = crate::sql::Buffer::for_engine(engine, text);
+    let statements = buffer.statements();
+    let index = match kind {
+        RoutineKind::Package if unit == "PACKAGE BODY" => 1,
+        _ => 0,
+    };
+    let range = statements.get(index)?.clone();
+    let body = &text[range.clone()];
+    // Line 1 is the unit's first line; a line past the end is no longer
+    // mappable, as the text may have been edited since the compile.
+    let mut lines = 1u32;
+    let mut line_start = 0usize;
+    if line == 0 {
+        return None;
+    }
+    while lines < line {
+        let newline = body[line_start..].find('\n')?;
+        line_start += newline + 1;
+        lines += 1;
+    }
+    let column = position.saturating_sub(1) as usize;
+    let within = line_start + column;
+    (within <= body.len()).then(|| range.start + within)
+}
+
 fn render_routine(
+    engine: crate::db::Engine,
+    target: crate::db::Target,
     tab: &ObjectTab,
-    scope: &str,
+    _scope: &str,
     bottom_corners: gpui::Corners<gpui::Pixels>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
     let code = fonts(cx).editor.clone();
-    let ObjectBody::Routine(routine) = &tab.body else {
+    let ObjectBody::Routine(routine_tab) = &tab.body else {
         return div().into_any_element();
     };
+    let routine = &routine_tab.routine;
     let kind = match routine.kind {
         RoutineKind::Function => "Function",
         RoutineKind::Procedure => "Procedure",
+        RoutineKind::Package => "Package",
+        RoutineKind::Trigger => "Trigger",
+        RoutineKind::Job => "Job",
     };
+    let editor = routine_tab.editor.clone();
+    let text = routine_tab.editor.read(cx).value().to_string();
+    let font_size = layout::chrome(layout::TEXT_MD);
+
+    // The compile row: the button, then what the last compile answered --
+    // running, the server's verdict on the object, or why it never ran.
+    let mut compile_row = control_row().border_b_1().border_color(t.border).child(
+        Button::new("compile-object")
+            .primary()
+            .label("Compile")
+            .disabled(matches!(
+                routine_tab.compile,
+                crate::session::CompileState::Running
+            ))
+            .on_click(cx.listener(|workspace, _, _, cx| {
+                workspace.compile_routine(cx);
+            })),
+    );
+    // Run gathers the arguments and shows what the run hands back, where the
+    // target can execute a routine at all. Packages, triggers and jobs are
+    // not callable units: the package's members are, the trigger fires, the
+    // job is scheduled.
+    if target.runs_routines()
+        && matches!(routine.kind, RoutineKind::Procedure | RoutineKind::Function)
+    {
+        compile_row = compile_row.child(Button::new("run-object").label("Run").on_click(
+            cx.listener(|workspace, _, _, cx| {
+                workspace.run_routine(cx);
+            }),
+        ));
+        if target.debugs_routines() {
+            compile_row = compile_row.child(Button::new("debug-object").label("Debug").on_click(
+                cx.listener(|workspace, _, _, cx| {
+                    workspace.run_routine(cx);
+                }),
+            ));
+        }
+    }
+    // The debugger controls: one row of the steps TOAD keeps on its toolbar.
+    // Which buttons are awake is read off the phase: a step is offered only at
+    // a stop, Resume doubles as the way out of one, Stop any time the run is
+    // live. The keys beside them are the keymap's.
+    if target.debugs_routines()
+        && matches!(routine.kind, RoutineKind::Procedure | RoutineKind::Function)
+    {
+        use crate::workspace::DebugPhase;
+        let phase = &routine_tab.debug.phase;
+        let stopped = matches!(phase, DebugPhase::Stopped);
+        let live = matches!(phase, DebugPhase::Starting | DebugPhase::Stopped);
+        let step_button =
+            |id: &'static str, label: &'static str, active: bool, step: crate::db::DebugStep| {
+                Button::new(id)
+                    .label(label)
+                    .disabled(!active)
+                    .on_click(cx.listener(move |workspace, _, _, cx| {
+                        workspace.debug_step(step, cx);
+                    }))
+            };
+        compile_row = compile_row
+            .child(step_button(
+                "debug-over",
+                "Step Over (F6)",
+                stopped,
+                crate::db::DebugStep::Over,
+            ))
+            .child(step_button(
+                "debug-into",
+                "Step Into (F7)",
+                stopped,
+                crate::db::DebugStep::Into,
+            ))
+            .child(step_button(
+                "debug-out",
+                "Step Out (F8)",
+                stopped,
+                crate::db::DebugStep::Out,
+            ))
+            .child(step_button(
+                "debug-resume",
+                "Resume (F5)",
+                stopped,
+                crate::db::DebugStep::Resume,
+            ))
+            .child(
+                Button::new("debug-stop")
+                    .label("Stop")
+                    .disabled(!live)
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        workspace.debug_stop(cx);
+                    })),
+            );
+        // Where the run is, in words: the probe reports positions to the
+        // highlight, and this line says what they cannot.
+        let note = match phase {
+            DebugPhase::Idle => None,
+            DebugPhase::Running => Some("running".to_string()),
+            DebugPhase::Failed => Some(routine_tab.debug.notice.clone().unwrap_or_default()),
+            DebugPhase::Starting => Some("starting".to_string()),
+            DebugPhase::Stopped => routine_tab
+                .debug
+                .position
+                .as_ref()
+                .map(|position| format!("stopped at line {}", position.2)),
+            DebugPhase::Terminated => Some(routine_tab.debug.notice.clone().unwrap_or_default()),
+        };
+        if let Some(note) = note.filter(|note| !note.is_empty()) {
+            compile_row = compile_row.child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(note),
+            );
+        }
+    }
+    match &routine_tab.compile {
+        crate::session::CompileState::Idle => {}
+        crate::session::CompileState::Running => {
+            compile_row = compile_row.child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child("Compiling…"),
+            );
+        }
+        crate::session::CompileState::Compiled => {
+            let message = match &routine_tab.status {
+                Some((status, errors)) if !status.is_empty() => {
+                    if errors.is_empty() {
+                        format!("Compiled — {status}")
+                    } else {
+                        format!("{status} — {} error(s)", errors.len())
+                    }
+                }
+                _ => "Compiled.".into(),
+            };
+            compile_row = compile_row.child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(message),
+            );
+        }
+        crate::session::CompileState::Failed(message) => {
+            compile_row = compile_row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.danger)
+                    .child(message.clone()),
+            );
+        }
+    }
+
+    crate::occurrences::sync_occurrences(&editor, t.accent, cx);
+    // The debugger's shades ride the same decoration machinery: breakpoint
+    // lines in red, the statement the probe is stopped at in amber.
+    crate::occurrences::sync_debug_marks(
+        &editor,
+        &routine_tab.debug.breakpoints,
+        routine_tab
+            .debug
+            .position
+            .as_ref()
+            .filter(|_| {
+                matches!(
+                    routine_tab.debug.phase,
+                    crate::workspace::DebugPhase::Stopped
+                )
+            })
+            // A step into a called unit answers the callee's position: its
+            // lines are not this editor's, and shading them would mark rows
+            // of the wrong procedure. Only a position in this unit shades.
+            .filter(|position| {
+                position.1.is_empty() || position.1.eq_ignore_ascii_case(&routine_tab.routine.name)
+            })
+            .map(|position| position.2 as usize),
+        t.danger,
+        t.success,
+        cx,
+    );
+
+    // The server's compile errors, each a click that selects where it is.
+    let errors = routine_tab
+        .status
+        .as_ref()
+        .map(|(_, errors)| errors.clone())
+        .unwrap_or_default();
+    let error_panel = (!errors.is_empty()).then(|| {
+        div()
+            .id("compile-errors")
+            .w_full()
+            .flex_shrink_0()
+            .max_h(px(180.0))
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(t.border)
+            .flex()
+            .flex_col()
+            .children(errors.iter().enumerate().map(|(at, error)| {
+                let offset = compile_error_offset(
+                    engine,
+                    &text,
+                    routine.kind,
+                    &error.unit,
+                    error.line,
+                    error.position,
+                );
+                let editor = editor.clone();
+                div()
+                    .id(("compile-error", at))
+                    .w_full()
+                    .px(px(layout::SPACE_SM))
+                    .py(px(layout::SPACE_XS))
+                    .flex()
+                    .gap(px(layout::SPACE_SM))
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(t.border))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(t.danger)
+                            .child(format!("{}:{}", error.line, error.position)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(t.text_muted)
+                            .child(error.text.clone()),
+                    )
+                    .on_click(move |_, window, cx| {
+                        if let Some(offset) = offset {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_selected_range(offset..offset, cx);
+                                editor.focus(window, cx);
+                            });
+                        }
+                    })
+            }))
+    });
 
     div()
         .size_full()
@@ -1657,17 +1945,24 @@ fn render_routine(
                         ),
                 ),
         )
+        .child(compile_row)
         .child(
-            div()
-                .id("routine-definition")
+            completion_target(&editor)
+                .key_context("Editor")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .smooth_scroll(&smooth_scoped("routine-definition", scope, cx))
                 .p(px(layout::SPACE_LG))
                 .font_family(code)
-                .child(routine.definition.clone()),
+                .child(
+                    Editor::new(&editor)
+                        .h_full()
+                        .appearance(false)
+                        .bordered(false)
+                        .text_size(px(font_size))
+                        .line_height(px(font_size * 1.55)),
+                ),
         )
+        .children(error_panel)
         .into_any_element()
 }
 

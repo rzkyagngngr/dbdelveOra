@@ -117,6 +117,11 @@ num-bigint = "=0.4.8"
 # foreign keys through, so this pin also decides which keys a diagram draws.
 turso_sdk_kit = { version = "=0.8.2", default-features = false, features = ["fts"] }
 turso_core = "=0.8.2"
+# turso_core's aegis compiles its bundled C with clang-cl on MSVC, which a
+# Windows machine without LLVM cannot build at all. The `pure-rust` feature
+# (softaes) is the same primitive in Rust; exact-pinned because a turso bump
+# that moves aegis past it has to re-decide this, not silently lose it.
+aegis = { version = "=0.9.15", features = ["pure-rust"] }
 
 # MySQL. Blocking, and with no tokio anywhere in its tree -- rust-mysql-simple
 # is the sibling of the blocking `postgres` client, not of `mysql_async`.
@@ -223,6 +228,19 @@ tiberius = { version = "=0.12.3", default-features = false, features = [
     "tds73",
     "rustls",
 ] }
+# Oracle. Oracle Corporation's own pure-Rust thin driver: no Instant Client,
+# blocking, so it is driven like the MySQL driver rather than tiberius. The
+# beta pin is deliberate -- the driver is the only pure-Rust implementation of
+# the wire protocol, and it has no stable release yet. It brings its own copies
+# of aes, cbc and sha2 at newer versions than the ones pinned for Snowflake,
+# since the ranges do not overlap; no existing pin is loosened for it.
+#
+# Cancellation has no public API in beta.6: the driver sends the wire-protocol
+# interrupt only while recovering from a call timeout of its own. A Cancel
+# therefore drops the connection the way ClickHouse's HTTP cancel does -- see
+# `db::oracle::cancel` and `Target::cancel_cost`.
+oracledb = { version = "=26.0.0-beta.6", default-features = false }
+
 # The runtime tiberius is driven on, and the adapter from tokio's socket to the
 # `futures` I/O traits tiberius speaks. Pinned to the versions already locked,
 # so naming them adds no copy. `rt-multi-thread`, `sync` and `macros` are for
@@ -571,6 +589,12 @@ members = [
 default-members = ["."]
 
 [patch.crates-io]
+# oracledb is vendored for one line of its Cargo.toml: its rustls dependency
+# is written without `default-features = false`, which pulls aws-lc-rs -- a
+# C build the workspace keeps out of the graph -- and leaves rustls unable
+# to pick a provider with both in the graph. The vendored copy asks for
+# `ring` alone. Drop this when upstream features its TLS dependencies.
+oracledb = { path = "vendor/oracledb" }
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }

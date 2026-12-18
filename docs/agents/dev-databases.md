@@ -196,3 +196,23 @@ Then check that it also connects with both fields blank under
 `AWS_PROFILE=<profile> AWS_REGION=<region>`, that a second connection on
 another profile connects alongside it, and that a profile name that does not
 exist fails by name rather than connecting as someone else.
+## Oracle
+
+Oracle is opt-in, as Db2 is: the image (`gvenzl/oracle-free:23-slim-faststart`)
+is about 2 GB. Start it with `docker compose --profile oracle up -d oracle`;
+the database URL is
+`oracle://dbdelve:dbdelve@127.0.0.1:51521/FREEPDB1` (`DBDELVE_ORACLE_PORT`),
+where FREEPDB1 is the pluggable database the image creates and `dbdelve` a
+plain user beside SYS, made by the image's `APP_USER` hand-off. The seed is
+`dev/oracle/seed.sql`: the image runs it once on a fresh volume, and by hand
+it is the `sqlplus` line the compose comment gives. It carries the
+conformance table every live test reads, a keyless table, and one of every
+PL/SQL object kind the catalog lists -- procedure, function, package with
+body, trigger, sequence, scheduler job. Two things the seed teaches: `UID`
+is a reserved word in Oracle, not a column name, and a data directory
+initialized by the XE 21c image is not one 23ai opens (`ORA-00205` on the
+control file) -- the volume is removed and recreated, never upgraded in
+place. Oracle Free is a full Oracle Database with its resource limits, so
+everything except multi-PDB administration is exercised as the paid editions
+would do it: `ALL_SOURCE`, `DBMS_METADATA`, packages and scheduler jobs
+included.

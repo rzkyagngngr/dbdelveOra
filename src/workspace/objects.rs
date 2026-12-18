@@ -183,7 +183,22 @@ impl Workspace {
             profile.session.structure_requests.insert(id, 0);
         }
         let body = match opened {
-            OpenedObject::Routine { routine, .. } => ObjectBody::Routine(routine),
+            OpenedObject::Routine { routine, .. } => {
+                let editor = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language(engine.syntax().highlighter())
+                        .soft_wrap(false)
+                        .placeholder("The object's source, compiled as edited.")
+                        .default_value(routine.definition.clone())
+                });
+                ObjectBody::Routine(crate::session::RoutineTab {
+                    routine,
+                    editor,
+                    compile: crate::session::CompileState::Idle,
+                    status: None,
+                    debug: crate::workspace::DebugTab::default(),
+                })
+            }
             OpenedObject::Structure { origin, .. } => {
                 let grid = structure_grid::new_grid(engine.syntax(), window, cx);
                 if let Some(loaded) = &known {
@@ -325,7 +340,10 @@ impl Workspace {
                 self.show_users(cx);
                 return;
             }
-            ObjectBody::Routine(_) => return,
+            ObjectBody::Routine(_) => {
+                self.load_routine_definition(id, cx);
+                return;
+            }
         };
         // A tab restored from a snapshot is `Complete` over rows nothing has
         // checked against the server, so it gets exactly one run -- and its
@@ -348,6 +366,105 @@ impl Workspace {
 
         self.load_structure(id, schema, relation, cx);
         self.requery_relation(id, |_, _, _, _| true, cx);
+    }
+
+    /// Read a routine tab's definition into its editor, once. Oracle's
+    /// catalog carries names only — the `DBMS_METADATA` read is one round
+    /// trip per object, too slow for the listing pass — so the text is asked
+    /// for when the tab is first visited. A completion whose editor the user
+    /// has already typed into is dropped: the text is the user's then, and
+    /// the server's answer would overwrite it.
+    pub(crate) fn load_routine_definition(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some((database, schema, name, kind, editor, in_flight)) =
+            self.profile().and_then(|profile| {
+                let tab = profile.session.objects.iter().find(|tab| tab.id == id)?;
+                let ObjectBody::Routine(routine_tab) = &tab.body else {
+                    return None;
+                };
+                // A definition the catalog carries (every engine but Oracle)
+                // is the tab's already, and nothing is read again.
+                if !routine_tab.routine.definition.is_empty()
+                    || !routine_tab.editor.read(cx).value().is_empty()
+                {
+                    return None;
+                }
+                Some((
+                    tab.database.clone(),
+                    tab.schema.clone(),
+                    // The tab is named with the identity arguments so
+                    // overloads tell apart; the object itself is named without
+                    // them, which is the only spelling the dictionary knows.
+                    routine_tab.routine.name.clone(),
+                    routine_tab.routine.kind,
+                    routine_tab.editor.clone(),
+                    profile.session.definition_requests.contains(&id),
+                ))
+            })
+        else {
+            return;
+        };
+        if in_flight {
+            tracing::warn!("routine-def: id {id} already in flight");
+            return;
+        }
+        let Some((profile_id, generation, routed)) = (match self.profile() {
+            Some(profile) => self.route_in(&profile.id.clone(), database),
+            None => None,
+        }) else {
+            tracing::warn!("routine-def: id {id} no route (connecting?)");
+            return;
+        };
+        tracing::warn!("routine-def: id {id} read starting");
+        if let Some(profile) = self.profile_mut() {
+            profile.session.definition_requests.insert(id);
+        }
+        let run = self.run_routed(
+            &profile_id,
+            generation,
+            routed,
+            move |connection| connection.routine_ddl(&schema, kind, &name),
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let result = run.await;
+            _ = workspace.update(cx, |workspace, cx| {
+                let Some(profile) = workspace
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == profile_id)
+                else {
+                    return;
+                };
+                profile.session.definition_requests.remove(&id);
+                let Ok(definition) = result else {
+                    tracing::warn!(
+                        "routine-def: id {id} read failed: {}",
+                        result.err().map(|e| e.message).unwrap_or_default()
+                    );
+                    return;
+                };
+                if definition.is_empty() {
+                    tracing::warn!("routine-def: id {id} read empty");
+                    return;
+                }
+                tracing::warn!("routine-def: id {id} read {} bytes", definition.len());
+                // `set_value` asks for the window the text is scrolled and
+                // measured in; the workspace's own is the only one there is.
+                let Some(window) = cx.windows().first().copied() else {
+                    return;
+                };
+                // `set_value` notifies the editor itself, which is the only
+                // view the text lands in.
+                _ = window.update(cx, |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        if editor.value().is_empty() {
+                            editor.set_value(definition, window, cx);
+                        }
+                    });
+                });
+            });
+        })
+        .detach();
     }
 
     /// Run a relation tab's statement again, after `change` has had its say
@@ -1019,10 +1136,315 @@ impl Workspace {
         database.filter(|database| own.as_ref() != Some(database))
     }
 
+    /// Compile the active routine tab's editor text: every statement of it in
+    /// order, then the object's status and errors read back off the server.
+    /// The text is the user's own, in full view in the editor it runs from;
+    /// the Compile that sends it is the confirmation a destructive verdict
+    /// would otherwise ask for, since there is nothing less ambiguous to
+    /// click than the button labelled for exactly this run. What the mode
+    /// will not run still refuses here, because the button is a confirmation
+    /// and not a privilege.
+    pub(crate) fn compile_routine(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let Some(tab) = profile.session.active_object() else {
+            return;
+        };
+        let ObjectBody::Routine(routine_tab) = &tab.body else {
+            return;
+        };
+        if matches!(routine_tab.compile, crate::session::CompileState::Running) {
+            return;
+        }
+        let (id, schema, name, kind) = (
+            tab.id,
+            tab.schema.clone(),
+            // The errors are the object's own rows in the dictionary, which
+            // knows it without the identity arguments the tab is named with.
+            routine_tab.routine.name.clone(),
+            routine_tab.routine.kind,
+        );
+        let database = tab.database.clone();
+        let text = routine_tab.editor.read(cx).value().to_string();
+        let engine = profile.config.target().engine;
+        let mode = profile.mode;
+        let statements: Vec<String> = sql::Buffer::for_engine(engine, &text)
+            .statements()
+            .iter()
+            .map(|range| text[range.clone()].to_string())
+            .collect();
+        let mut failure = |message: String, cx: &mut Context<Self>| {
+            if let Some(profile) = self.profile_mut()
+                && let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id)
+                && let ObjectBody::Routine(routine_tab) = &mut tab.body
+            {
+                routine_tab.compile = crate::session::CompileState::Failed(message);
+            }
+            cx.notify();
+        };
+        if statements.is_empty() {
+            failure("There is nothing to compile.".into(), cx);
+            return;
+        }
+        // The strictest statement decides the mode the whole compile needs:
+        // the server runs them in order, so a compile that stopped half way
+        // for a mode it never had would leave half a package behind.
+        if let Some(verdict) = statements
+            .iter()
+            .map(|statement| sql::classify(engine, statement))
+            .max_by_key(|verdict| verdict.mode)
+            && verdict.mode > mode
+        {
+            failure(
+                format!(
+                    "Compiling needs the {} connection mode; this one is {}.",
+                    verdict.mode.label(),
+                    mode.label()
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some((profile_id, generation, routed)) = (match self.profile() {
+            Some(profile) => self.route_in(&profile.id.clone(), database.clone()),
+            None => None,
+        }) else {
+            return;
+        };
+        if let Some(profile) = self.profile_mut()
+            && let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id)
+            && let ObjectBody::Routine(routine_tab) = &mut tab.body
+        {
+            routine_tab.compile = crate::session::CompileState::Running;
+        }
+        cx.notify();
+        let run = self.run_routed(
+            &profile_id,
+            generation,
+            routed,
+            move |connection| {
+                for statement in &statements {
+                    connection
+                        .query(statement, &Default::default(), crate::db::Fetch::default())
+                        .map_err(|error| DbError {
+                            message: format!(
+                                "The compile stopped at a statement: {}",
+                                error.message
+                            ),
+                            position: None,
+                        })?;
+                }
+                connection.compile_errors(&schema, kind, &name)
+            },
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let result = run.await;
+            _ = workspace.update(cx, |workspace, cx| {
+                let Some(profile) = workspace
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.id == profile_id)
+                else {
+                    return;
+                };
+                let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id) else {
+                    return;
+                };
+                let ObjectBody::Routine(routine_tab) = &mut tab.body else {
+                    return;
+                };
+                match result {
+                    Ok((status, errors)) => {
+                        routine_tab.compile = crate::session::CompileState::Compiled;
+                        routine_tab.status = Some((
+                            status,
+                            errors
+                                .into_iter()
+                                .map(
+                                    |(unit, line, position, text)| crate::session::CompileError {
+                                        unit,
+                                        line,
+                                        position,
+                                        text,
+                                    },
+                                )
+                                .collect(),
+                        ));
+                        // The first error is jumped to and its line selected
+                        // without being asked, as an IDE does: the cursor
+                        // lands where the fix starts, the selection marking
+                        // the line the server complained of.
+                        if let Some((_, errors)) = &routine_tab.status
+                            && let Some(first) = errors.first()
+                        {
+                            let text = routine_tab.editor.read(cx).value().to_string();
+                            if let Some(offset) = crate::views::compile_error_offset(
+                                engine,
+                                &text,
+                                routine_tab.routine.kind,
+                                &first.unit,
+                                first.line,
+                                first.position,
+                            ) {
+                                // The whole line, so the mark reads as the
+                                // line's and not as a caret blinking in it.
+                                let start =
+                                    text[..offset].rfind('\n').map(|at| at + 1).unwrap_or(0);
+                                let end = text[offset..]
+                                    .find('\n')
+                                    .map(|at| offset + at)
+                                    .unwrap_or(text.len());
+                                let editor = routine_tab.editor.clone();
+                                if let Some(handle) = cx.windows().first().copied() {
+                                    _ = handle.update(cx, |_, window, cx| {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.set_selected_range(start..end, cx);
+                                            editor.focus(window, cx);
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        routine_tab.compile = crate::session::CompileState::Failed(error.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the object the cursor sits on in the editor in front, whether that
+    /// editor is a query tab's or a routine tab's. The reference is read as
+    /// Oracle reads one: a bare word, or `schema.word` qualified, case-folded
+    /// the way the engine folds identifiers. Resolution looks in the
+    /// connection's own schema first, as the server would, then at every
+    /// schema when exactly one matches; an ambiguous or unknown name opens
+    /// nothing and says so in the notice line.
+    pub(crate) fn go_to_definition(
+        &mut self,
+        _: &crate::actions::GoToDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        // The editor in front: a query tab's buffer, or a routine tab's
+        // definition. Anything else has no text to read a name out of.
+        let editor = match profile.session.active_object() {
+            None => profile
+                .session
+                .active_query_tab()
+                .map(|tab| tab.editor.clone()),
+            Some(tab) => match &tab.body {
+                ObjectBody::Routine(routine_tab) => Some(routine_tab.editor.clone()),
+                _ => None,
+            },
+        };
+        let Some(editor) = editor else {
+            return;
+        };
+        let (text, cursor) = {
+            let state = editor.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let Some((qualifier, name)) = object_name_at(&text, cursor) else {
+            return;
+        };
+        let folds_upper = engine.spec().sql.identifier_folds_upper;
+        let fold = |text: &str| {
+            if folds_upper {
+                text.to_ascii_uppercase()
+            } else {
+                text.to_string()
+            }
+        };
+        let wanted = fold(&name);
+        // The schema an unqualified name resolves in first: the connection's
+        // own, which for Oracle is the user's.
+        let own = profile.config.server().map(|server| fold(&server.user));
+        let crate::session::CatalogState::Loaded(catalog, _) = &profile.catalog else {
+            return;
+        };
+        let named = |candidate: &str| fold(candidate) == wanted;
+        let in_schema = |schema: &crate::db::Schema| {
+            schema
+                .routines
+                .iter()
+                .find(|routine| named(&routine.name))
+                .map(|routine| {
+                    (
+                        schema.name.clone(),
+                        None,
+                        Some(routine.clone()),
+                        String::new(),
+                    )
+                })
+                .or_else(|| {
+                    schema
+                        .relations
+                        .iter()
+                        .find(|relation| named(&relation.name))
+                        .map(|relation| {
+                            (
+                                schema.name.clone(),
+                                Some((relation.name.clone(), relation.kind)),
+                                None,
+                                String::new(),
+                            )
+                        })
+                })
+        };
+        // (schema, relation, routine, error): one of the middle two is found.
+        let resolved = match &qualifier {
+            Some(qualifier) => {
+                let qualifier = fold(qualifier);
+                catalog
+                    .schemas
+                    .iter()
+                    .find(|schema| fold(&schema.name) == qualifier)
+                    .and_then(in_schema)
+            }
+            None => catalog
+                .schemas
+                .iter()
+                .find(|schema| Some(fold(&schema.name)) == own)
+                .and_then(in_schema)
+                .or_else(|| {
+                    let matches: Vec<_> = catalog.schemas.iter().filter_map(in_schema).collect();
+                    (matches.len() == 1)
+                        .then(|| matches.into_iter().next())
+                        .flatten()
+                }),
+        };
+        let Some((schema, relation, routine, _)) = resolved else {
+            return;
+        };
+        let opened = match (relation, routine) {
+            (Some((name, kind)), _) => crate::session::OpenedObject::Relation {
+                schema,
+                name,
+                kind,
+                filter: String::new(),
+                filters: Vec::new(),
+            },
+            (None, Some(routine)) => crate::session::OpenedObject::Routine { schema, routine },
+            (None, None) => return,
+        };
+        if let Some(id) = self.open_object(opened, None, window, cx) {
+            self.activate_tab(Tab::Object(id), window, cx);
+            self.remember_profiles(cx);
+        }
+    }
+
     /// The connection of `database` (`None` for its own) of the connection
     /// `id`, in front or not, by id and generation, with how to reach it.
-    /// Another database's is its session, which a read with none open opens
-    /// first.
     pub(super) fn route_in(
         &self,
         id: &str,
@@ -3165,6 +3587,61 @@ pub(crate) fn catalog_in<'a>(profile: &'a Profile, database: Option<&str>) -> Op
     }
 }
 
+/// The object reference `cursor` sits on in `text`: a bare word, or
+/// `schema.word` with its qualifier. Word characters are Oracle's --
+/// letters, digits, `_`, `$` and `#` -- which is also a superset of what the
+/// other engines read bare, and a word in double quotes keeps its case and
+/// reads past the spaces an unquoted word would end at. Nothing here parses
+/// SQL: the reference is the word the cursor is in or touching, wherever it
+/// appears, because a name in a comment is still somewhere a user points at
+/// meaning the object.
+fn object_name_at(text: &str, cursor: usize) -> Option<(Option<String>, String)> {
+    let bytes = text.as_bytes();
+    let cursor = cursor.min(bytes.len());
+    let word_byte = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#');
+    let is_word = |at: usize| at < bytes.len() && word_byte(bytes[at]);
+    // The word the cursor is in or at the edge of: a cursor just past the
+    // word's end still names it, as one just before its first letter does.
+    let mut start = cursor;
+    while start > 0 && is_word(start - 1) {
+        start -= 1;
+    }
+    let mut end = cursor;
+    while end < bytes.len() && is_word(end) {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+    // Quotes tight around the word keep the text's own case, which is what
+    // quoting means; they are part of neither name.
+    let quoted = start > 0 && bytes[start - 1] == b'"' && end < bytes.len() && bytes[end] == b'"';
+    let name = if quoted {
+        start -= 1;
+        end += 1;
+        text[start + 1..end - 1].to_string()
+    } else {
+        text[start..end].to_string()
+    };
+    // `schema.name`: one word before the dot, no further back. Quoting the
+    // qualifier is rare enough to leave to the bare word.
+    let qualifier = if start > 0 && bytes[start - 1] == b'.' {
+        let before_dot = start - 1;
+        if before_dot == 0 || !is_word(before_dot - 1) {
+            None
+        } else {
+            let mut qualifier_start = before_dot;
+            while qualifier_start > 0 && is_word(qualifier_start - 1) {
+                qualifier_start -= 1;
+            }
+            Some(text[qualifier_start..before_dot].to_string())
+        }
+    } else {
+        None
+    };
+    Some((qualifier, name))
+}
+
 /// The object `target` names in `catalog`, ready to open.
 fn opened_from(catalog: &Catalog, target: ExplorerTarget) -> Option<OpenedObject> {
     match target {
@@ -3384,6 +3861,58 @@ mod tests {
     use super::*;
 
     use crate::db::{Routine, RoutineKind, Schema};
+
+    #[test]
+    fn the_name_at_the_cursor_is_the_word_it_is_in() {
+        let sql = "SELECT * FROM dbdelve.conformance";
+        // In the middle, at either edge, and just past the word. The schema
+        // before the dot qualifies the reference, as the server reads it.
+        assert_eq!(
+            object_name_at(sql, sql.find("conformance").unwrap() + 3),
+            Some((Some("dbdelve".into()), "conformance".into()))
+        );
+        assert_eq!(
+            object_name_at(sql, sql.len()),
+            Some((Some("dbdelve".into()), "conformance".into()))
+        );
+        assert_eq!(
+            object_name_at(sql, sql.find("FROM").unwrap() + 2),
+            Some((None, "FROM".into()))
+        );
+    }
+
+    #[test]
+    fn a_qualified_name_at_the_cursor_keeps_its_schema() {
+        let sql = "BEGIN dbdelve.auditing.purge; END;";
+        assert_eq!(
+            object_name_at(sql, sql.find("auditing").unwrap() + 2),
+            Some((Some("dbdelve".into()), "auditing".into()))
+        );
+        // The schema itself resolves unqualified: F4 on it means the object
+        // the whole reference names, and the cursor read is the word alone.
+        assert_eq!(
+            object_name_at(sql, sql.find("dbdelve").unwrap() + 2),
+            Some((None, "dbdelve".into()))
+        );
+    }
+
+    #[test]
+    fn a_quoted_name_at_the_cursor_keeps_its_case() {
+        // A quoted name keeps the text's own case, which is what quoting
+        // means; one with a space in it is past what word scanning reads,
+        // as the extraction's own comment says.
+        let sql = "SELECT * FROM \"MyTable\"";
+        assert_eq!(
+            object_name_at(sql, sql.find("MyTable").unwrap() + 3),
+            Some((None, "MyTable".into()))
+        );
+    }
+
+    #[test]
+    fn no_word_at_the_cursor_is_no_reference() {
+        assert_eq!(object_name_at("SELECT  *  FROM t", 7), None);
+        assert_eq!(object_name_at("", 0), None);
+    }
 
     fn stored(name: &str, routine: bool) -> store::StoredObject {
         store::StoredObject {

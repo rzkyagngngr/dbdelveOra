@@ -431,6 +431,29 @@ impl Workspace {
                         .map(IntoElement::into_any_element),
                     );
                 }
+                if form.engine.connects_by_sid() {
+                    connection.push(
+                        ui::option_row(
+                            "Connect by SID",
+                            Some(
+                                "The database is the instance's SID (host:port:sid) rather                                  than a service name (host:port/service)."
+                                    .into(),
+                            ),
+                            ui::switch("connect-by-sid", form.sid, t).on_click(cx.listener(
+                                |workspace, _, _window, cx| {
+                                    if let Some(form) = &mut workspace.form {
+                                        form.sid = !form.sid;
+                                        form.error = None;
+                                        form.test = None;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                            t,
+                        )
+                        .into_any_element(),
+                    );
+                }
                 // Shown for every engine that takes one rather than only once
                 // typed, so no row leaves the screen with the focus in it.
                 if form.target().takes_password_command() {
@@ -2441,7 +2464,10 @@ impl Workspace {
             // Forms with fields and a list of their own, which Tab moves the
             // keyboard through and whose buttons act through their own handlers.
             // The role form's Tab reaches its buttons (`step_role_form`).
-            Some("import-rows" | "schema-export" | "filter-picker" | "role-form") | None => 0,
+            Some(
+                "import-rows" | "schema-export" | "filter-picker" | "role-form" | "routine-run",
+            )
+            | None => 0,
             Some("show-grants") => 1,
             // Deny alone: Approve is click-only and never a stop.
             Some("agent-approval") => 1,

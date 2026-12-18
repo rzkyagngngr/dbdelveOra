@@ -8,7 +8,7 @@
 
 use super::{
     Builtin, ColumnDefinition, Fields, Property, RelationKind, Syntax, builtins, clickhouse,
-    duckdb, mongo, mssql, mysql, postgres, redis,
+    duckdb, mongo, mssql, mysql, oracle, postgres, redis,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -464,6 +464,12 @@ pub struct SqlSpec {
     /// SQLite's integers take `1` and `0` only.
     pub boolean_literal: BooleanLiteral,
     pub params: Params,
+    /// The pseudo-column that names one row of a table exactly, the way
+    /// Oracle's `ROWID` does, or `None` where the engine has none. A read
+    /// that projects it is edited by it: the value is the row's identity,
+    /// so no primary key is looked up and no value is ever compared, which
+    /// is what makes the match exact where a match by values cannot be.
+    pub row_id: Option<&'static str>,
     pub paging: Paging,
     pub select_top: SelectTop,
     pub truncate: Truncate,
@@ -586,6 +592,7 @@ impl SqlSpec {
         literal_offsets: true,
         boolean_literal: BooleanLiteral::TrueFalse,
         params: Params::Question,
+        row_id: None,
         paging: Paging::LimitOffset,
         select_top: SelectTop::Limit,
         truncate: Truncate::Truncate,
@@ -753,6 +760,9 @@ pub enum Paging {
 pub enum SelectTop {
     Limit,
     Top,
+    /// `FETCH FIRST 100 ROWS ONLY`, after the table: Oracle's spelling, which
+    /// has neither `LIMIT` nor `TOP`.
+    FetchFirst,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -850,6 +860,9 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
+    /// Oracle's two terminators: `;` for SQL, a `/` alone on its line for a
+    /// PL/SQL unit, whose body's own `;`s are inside it.
+    PlSql,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -882,6 +895,7 @@ pub enum ParserDialect {
     Snowflake,
     MsSql,
     ClickHouse,
+    Oracle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2172,6 +2186,102 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
         fetched_literal: None,
         match_value: None,
     },
+};
+
+pub(crate) const ORACLE: EngineSpec = EngineSpec {
+    id: "oracle",
+    built_in_driver: true,
+    dbms_names: &["Oracle"],
+    label: "Oracle",
+    schemes: &["oracle"],
+    file_extensions: &[],
+    logo: "icons/engine-oracle.svg",
+    // Oracle's brand red.
+    brand: 0xC74634,
+    syntax: Syntax::Sql,
+    layout: Fields::Server,
+    default_port: Some(oracle::DEFAULT_PORT),
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: true,
+    keeps_alive: true,
+    driver_properties: &[],
+    resolves_srv: false,
+    system_databases: &[],
+    binary_types: &["raw", "long raw", "blob", "bfile"],
+    binary_text: Some(BinaryText::Bare),
+    numeric_types: &[],
+    type_wrappers: &[],
+    hints: Hints {
+        database: "The service name",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        identifier_folds_upper: true,
+        statement_split: StatementSplit::PlSql,
+        break_text: BreakText::PipedChrLinesOnly,
+        national_strings: true,
+        boolean_literal: BooleanLiteral::OneZero,
+        // Colon-numbered (`:1`) is Oracle's own spelling, which no variant of
+        // `Params` spells; the insert template is generated text the gate
+        // reads back, so the closest shape is used rather than a new one the
+        // gates would have to learn first.
+        params: Params::Question,
+        row_id: Some("ROWID"),
+        paging: Paging::OffsetFetch,
+        select_top: SelectTop::FetchFirst,
+        parser_dialect: ParserDialect::Oracle,
+        regex: RegexMatch::RegexpLike,
+        // No escape character by default, as the standard: a value holding a
+        // wildcard is refused rather than matched wrongly.
+        substring: SubstringMatch::LikePlain,
+        // Oracle's transactions open implicitly on the first statement, and
+        // there is no `BEGIN` to write into a batch: `implicit_transaction`
+        // is what writes none, and the COMMIT and ROLLBACK a batch closes
+        // with are Oracle's own spellings already. ponytail: `SET TRANSACTION
+        // READ WRITE` is the explicit opening the gate does not read yet.
+        transactions: true,
+        implicit_transaction: true,
+        transaction: Transaction::Begin,
+        // No `read_only_session`: `SET TRANSACTION READ ONLY` ends with the
+        // transaction it names, so it holds nothing past the first COMMIT.
+        // The Read-only mode is the gate's alone here.
+        // No Explain: `EXPLAIN PLAN FOR` writes to a plan table rather than
+        // returning rows, so there is no prefix form a copy of the statement
+        // can take.
+        identity_defaults: &[DefaultMarker::Prefix("GENERATED")],
+        identity_insert: IdentityInsert::Plain,
+        builtins: builtins::oracle::BUILTINS,
+        // `drafts` without `null_terms` or `row_terms`: rows are named by
+        // ROWID, an exact identity, so the terms a match by values would
+        // need are never written -- and never needed, where LOB columns admit
+        // no equality match (`ORA-00932`) and the empty-string-is-NULL
+        // collapse would make such a match unreliable besides.
+        drafts: true,
+        ..SqlSpec::ANSI
+    },
+    abilities: Abilities {
+        // Rows project `ROWID` and are edited by it: the value is the row's
+        // exact identity, so the match-by-values hazards above never apply.
+        edits: true,
+        inserts: true,
+        inserts_into_views: true,
+        imports: true,
+        assigns_default: true,
+        copies_ddl: true,
+        lists_sequences: true,
+        // No `draws_diagrams` yet: the foreign keys are read in `structure`,
+        // but the bulk graph read is its own assembly (`graph.rs`) and no
+        // Oracle spelling of it is written.
+        // No `switches_database`: the service is the database. No
+        // `picks_schema` yet: `ALTER SESSION SET CURRENT_SCHEMA` fits none of
+        // the shapes the picker spells until one is taught it.
+        // No `exports_schema`: `DBMS_METADATA` output is close to runnable
+        // but carries storage clauses and segment attributes a replay has to
+        // strip first.
+        ..Abilities::NONE
+    },
+    hooks: Hooks::NONE,
 };
 
 pub(crate) const MONGODB: EngineSpec = EngineSpec {

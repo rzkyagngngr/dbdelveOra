@@ -1436,3 +1436,108 @@ carries, engine by engine:
   not. The visibility dialog states this for any SQLite file whose header does
   not say WAL (`sqlite::journal_is_wal`), read once when the dialog opens.
   Turso does not block commits.
+- **Oracle is the beta `oracledb` crate, and what the beta does not have is
+  decided, not worked around.** It is pure-Rust thin (no Instant Client),
+  blocking, driven like the MySQL driver rather than on a tokio runtime, and
+  pinned exact like every other correctness dependency. There is **no cancel
+  API** -- the wire-protocol interrupt is internal to the driver's own
+  call-timeout recovery -- so `cancel` fails with the reason said, and a
+  statement that cannot be stopped says so rather than pretending. There is
+  **no TLS configuration surface**, so `sslmode` is honoured the only way hard
+  rule 6 allows: `disable` and `prefer` connect plaintext (native network
+  encryption, which the driver always applies to authentication, is not TLS
+  and is not claimed as one) and the rest are refused by name. When the driver
+  grows either surface, both decisions are revisited, not patched around.
+- **Oracle's service is the database.** There is no database switch, no
+  multi-database catalog and no `current_schema` picker (`ALTER SESSION` is a
+  later answer), so `Databases` is the one service the profile named and
+  schemas are the instance's users minus `oracle_maintained = 'Y'`. Schemas
+  fold upper: a bare `scott` connects as SCOTT, and the catalog's names are
+  shown as the server keeps them. The connect string the thin driver reads is
+  `host:port/service` -- or `host:port:sid` when the profile's Connect by SID
+  is set (`OracleConfig::sid`, stored as `sid` beside MongoDB's `srv`), which
+  is what `ServerConfig`'s database field then names. A connection URL spells
+  no SID of its own: its path reads as the service name, and the form's
+  toggle is where a SID is chosen.
+- **Oracle transactions open implicitly and never bracket a batch.** Oracle
+  has no `BEGIN` statement -- a transaction opens on the first DML -- so
+  `SqlSpec::transaction` is `Transaction::None`, a batch is not atomic, and a
+  failed draft is partial, with the `COMMIT`/`ROLLBACK` rows the toggle's own
+  as the user's explicit control. `SET TRANSACTION` brackets nothing the gate
+  recognizes, so it is not driven as one.
+- **PL/SQL is `Unreadable` to sqlparser 0.63, on purpose.** `BEGIN`, `DECLARE`
+  and `CALL` parse in no dialect the gate uses, so they confirm once and run --
+  typos included, which is the documented price until the parser learns them
+  (the upgrade path is extending the `OracleDialect`, not loosening the gate).
+  Statement splitting is `oracle_statements` in `sql.rs` (`StatementSplit::PlSql`),
+  the scanner SQL*Plus itself is: a PL/SQL unit (anonymous `DECLARE`/`BEGIN`,
+  or a `CREATE` whose object words include `PROCEDURE`, `FUNCTION`, `PACKAGE`,
+  `PACKAGE BODY`, `TRIGGER` or `TYPE`) ends at a `/` alone on its line, and
+  everything else at its semicolon. The `/` is excluded from the statement
+  text, as a semicolon is.
+- **Routines compile from their object tab's own editor.** A routine tab is
+  not a read-only definition: it is an editor opened on the server's own
+  `CREATE OR REPLACE` (`DBMS_METADATA.GET_DDL`, spec and body joined by the
+  `/` line for a package), and Compile sends the buffer's statements in
+  order -- the user's own text, unreadable to sqlparser as PL/SQL is, so the
+  Compile click is the confirmation the gate would otherwise ask, and the
+  statements run in whatever mode the verdicts need (most answer Full, since
+  unknown statements do). Compile status and errors are read back from
+  `ALL_OBJECTS` and `ALL_ERRORS` per unit, a package body's line numbers
+  remapped past the spec's length, and an error click jumps the editor to
+  the position.
+- **A procedure or function runs from its object tab's Run button**
+  (`Target::runs_routines`, built-in Oracle only). The dialog reads the
+  routine's arguments from `ALL_ARGUMENTS` (`Connection::routine_arguments`,
+  the first `OVERLOAD` group only) and offers a field per `IN`/`IN OUT`
+  parameter; `execute_routine` runs one anonymous block that converts the
+  text inputs in `DECLARE` assignments, calls with named notation (a
+  defaulted argument left empty is left out of the call, and a call without
+  arguments spells no parentheses -- `name()` is a syntax error in Oracle),
+  and reads the `OUT`/`IN OUT` parameters, the function's return and the
+  run's `DBMS_OUTPUT` lines back in the same round trip, every output
+  through `TO_CHAR` into a `VARCHAR2(32767)` bind sized by its spaces
+  content. The binds are positional and the driver ties values to
+  placeholders by order of first appearance in the text, so the block is
+  written inputs first, readbacks last, in argument order. Object, record
+  and cursor parameter types are refused by name rather than guessed at.
+  Two dictionary facts cost hours: `ALL_ARGUMENTS` answers no rows for an
+  object whose compile is `INVALID`, and a `NULL` `OVERLOAD` is the
+  non-overloaded routine rather than a missing one.
+- **Paging is `OFFSET … FETCH NEXT` with `DUAL` as the seed's table.** Oracle
+  reads no `SELECT` without a `FROM`, so the nothing-ordering subquery is
+  `(SELECT NULL FROM DUAL)` there (sql.rs strips both spellings), and a preview
+  is `FETCH FIRST 100 ROWS ONLY` (`SelectTop::FetchFirst`).
+- **Reads stop at the row limit by dropping the cursor.** The thin driver
+  closes the server-side cursor when its `Cursor` drops, which is the bounded
+  cost of a capped read; there is no kill beside it because there is no cancel.
+- **Values render by `DbType`, and `fetch_lobs` is never set: the name reads
+  backwards.** With it the driver hands every LOB over as a locator object no
+  `String` or `Vec<u8>` extraction reads -- verified live, it breaks
+  `GET_DDL`'s `CLOB` output and every LOB cell with it. Without it the columns
+  are defined for inline conversion and arrive as `LONG`/`LONG_RAW` text and
+  bytes, which is what the extraction arms are written against. `NUMBER` is
+  the driver's exact decimal, timestamps and intervals are the driver's own
+  `Display`, RAW is uppercase hex as SQL*Plus renders it, JSON is spelled here
+  because `JsonValue` renders nothing of its own, and `VECTOR` renders dense
+  or sparse as Oracle spells one. `OBJECT` and `CURSOR` cells render nothing
+  rather than a wrong value.
+- **A query tab's edits are reviewed, never appended.** Oracle has no verified
+  apply, so its rows answer no edit target and the grid stays read-only with
+  the reason said; a draft on an object tab reviews rather than applies
+  unverified. `edit_target` is the upgrade path.
+- **The catalog is the data dictionary's, read whole.** Relations, routines,
+  sequences, sizes and references come from `ALL_OBJECTS`,
+  `ALL_SCHEDULER_JOBS`, `ALL_SEQUENCES`, `ALL_TABLES`/`ALL_SEGMENTS` and the
+  constraint tables, filtered to `oracle_maintained = 'N'` owners. Routines
+  are procedures, functions, packages, triggers and scheduler jobs -- jobs
+  are not in `ALL_OBJECTS` and their DDL is `GET_DDL('PROCOBJ')`, a
+  `DBMS_SCHEDULER.CREATE_JOB` block. `DBMS_METADATA`'s type spellings are not
+  `ALL_OBJECTS`': a package spec is `PACKAGE_SPEC` and its body `PACKAGE_BODY`
+  (`'PACKAGE BODY'` is rejected), and `'PACKAGE'` alone answers both in one
+  text the unit boundary could not be counted in, so spec and body are read
+  separately and joined by the `/` line themselves. A package body's row is
+  not an object of its own in the tree.
+- **The importers read two names.** DBeaver's provider `oracle` and
+  TablePlus's `Oracle` both map in; the SSL modes offered are the plaintext
+  two, since the beta driver cannot honour a stronger one.

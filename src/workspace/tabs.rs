@@ -1355,6 +1355,9 @@ impl Workspace {
         }
         // Only while in front: the quit question and the run prompts go up
         // over it, and are backed out of first.
+        if self.dialog_in_front.get() == Some("routine-run") && self.close_routine_run(cx) {
+            return;
+        }
         if self.dialog_in_front.get() == Some("about") && self.close_about(cx) {
             return;
         }

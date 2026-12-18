@@ -30,7 +30,7 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 99] = [
+const ICONS: [(&str, &IconData); 102] = [
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -77,6 +77,9 @@ const ICONS: [(&str, &IconData); 99] = [
     ("icons/list-tree.svg", icondata_lu::LuListTree),
     ("icons/square-function.svg", icondata_lu::LuSquareFunction),
     ("icons/square-play.svg", icondata_lu::LuSquarePlay),
+    ("icons/package.svg", icondata_lu::LuPackage),
+    ("icons/zap.svg", icondata_lu::LuZap),
+    ("icons/calendar-clock.svg", icondata_lu::LuCalendarClock),
     ("icons/list-ordered.svg", icondata_lu::LuListOrdered),
     ("icons/play.svg", icondata_lu::LuPlay),
     ("icons/square-pen.svg", icondata_lu::LuSquarePen),
@@ -101,7 +104,6 @@ const ICONS: [(&str, &IconData); 99] = [
     ("icons/folder-plus.svg", icondata_lu::LuFolderPlus),
     ("icons/pin.svg", icondata_lu::LuPin),
     ("icons/pin-filled.svg", &PIN_FILLED_DATA),
-    ("icons/package.svg", icondata_lu::LuPackage),
     ("icons/code.svg", icondata_lu::LuCode),
     ("icons/braces.svg", icondata_lu::LuBraces),
     ("icons/terminal.svg", icondata_lu::LuTerminal),
@@ -129,6 +131,9 @@ const ICONS: [(&str, &IconData); 99] = [
     ("icons/engine-snowflake.svg", icondata_si::SiSnowflake),
     ("icons/engine-clickhouse.svg", icondata_si::SiClickhouse),
     ("icons/engine-sqlserver.svg", icondata_lu::LuServer),
+    // No Oracle in simple-icons as icondata_si 0.1.0 packages it; the
+    // cylinder is the database glyph, as SQL Server falls back to LuServer.
+    ("icons/engine-oracle.svg", icondata_lu::LuCylinder),
     ("icons/engine-mongodb.svg", icondata_si::SiMongodb),
     ("icons/engine-redis.svg", icondata_si::SiRedis),
     ("icons/bot.svg", icondata_lu::LuBot),
@@ -245,6 +250,9 @@ pub mod icon {
     pub const FOREIGN_TABLE: &str = "icons/globe.svg";
     pub const FUNCTION: &str = "icons/square-function.svg";
     pub const PROCEDURE: &str = "icons/square-play.svg";
+    pub const PACKAGE: &str = "icons/package.svg";
+    pub const TRIGGER: &str = "icons/zap.svg";
+    pub const JOB: &str = "icons/calendar-clock.svg";
     pub const SEQUENCE: &str = "icons/list-ordered.svg";
     pub const STRUCTURE: &str = "icons/list-tree.svg";
     pub const DIAGRAM: &str = "icons/network.svg";

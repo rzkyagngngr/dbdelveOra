@@ -140,6 +140,9 @@ pub(crate) struct ConnectionForm {
     /// The host is a DNS name listing the servers, where
     /// `Engine::resolves_srv`.
     pub(crate) srv: bool,
+    /// Connect by SID rather than by service name, where
+    /// `Engine::connects_by_sid`.
+    pub(crate) sid: bool,
     /// The profile's login database, which the form does not show and keeps
     /// as it was.
     pub(crate) login_database: Option<String>,
@@ -397,6 +400,10 @@ impl ConnectionForm {
                 | ConnectionConfig::Turso { path, .. }
                 | ConnectionConfig::DuckDb { path, .. },
             ) => Some(path.as_str()),
+            _ => None,
+        };
+        let oracle = match config {
+            Some(ConnectionConfig::Oracle(oracle)) => Some(oracle),
             _ => None,
         };
         let mongo = match config {
@@ -837,6 +844,7 @@ impl ConnectionForm {
             options,
             service,
             srv: mongo.is_some_and(|mongo| mongo.srv),
+            sid: oracle.is_some_and(|oracle| oracle.sid),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
             aws_profile,
             aws_region,
@@ -1055,6 +1063,10 @@ impl ConnectionForm {
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
             Engine::MariaDb => ConnectionConfig::MariaDb(self.server(cx)?),
             Engine::SqlServer => ConnectionConfig::SqlServer(self.server(cx)?),
+            Engine::Oracle => ConnectionConfig::Oracle(crate::db::OracleConfig {
+                server: self.server(cx)?,
+                sid: self.sid,
+            }),
             // A blank username sends none, and the server signs in `default`.
             Engine::ClickHouse => ConnectionConfig::ClickHouse(self.server_requiring(&[], cx)?),
             Engine::Snowflake => ConnectionConfig::Snowflake(self.account(cx)?),
@@ -2197,6 +2209,7 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::MariaDb(server)
         | ConnectionConfig::SqlServer(server)
         | ConnectionConfig::ClickHouse(server)
+        | ConnectionConfig::Oracle(crate::db::OracleConfig { server, .. })
         | ConnectionConfig::MongoDb(MongoConfig { server, .. }) => if server.database.is_empty() {
             config
                 .service()
@@ -2354,6 +2367,7 @@ mod tests {
                     | Engine::Sqlite
                     | Engine::Turso
                     | Engine::DuckDb
+                    | Engine::Oracle
             );
             assert_eq!(
                 Target::built_in(engine).takes_startup_script(),

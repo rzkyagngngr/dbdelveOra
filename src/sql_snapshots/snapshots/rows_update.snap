@@ -1145,6 +1145,133 @@ source: src/sql_snapshots.rs
 [mssql] empty keys
   (none)
 
+[oracle] plain · plain
+  |UPDATE "public"."accounts" SET "Name" = N'ok' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · single quote
+  |UPDATE "public"."accounts" SET "Name" = N'it''s' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · backslash
+  |UPDATE "public"."accounts" SET "Name" = N'back\\slash' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · backslash before quote
+  |UPDATE "public"."accounts" SET "Name" = N'\\''' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · odd backslashes then quote
+  |UPDATE "public"."accounts" SET "Name" = N'a\\\\\\''b' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · unicode
+  |UPDATE "public"."accounts" SET "Name" = N'李小龍 ünï 😀' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · empty
+  |UPDATE "public"."accounts" SET "Name" = N'' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · newline and tab
+  |UPDATE "public"."accounts" SET "Name" = N'a|
+  |b\u{9}c' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · control characters
+  |UPDATE "public"."accounts" SET "Name" = N'a\u{0}b\u{7}' WHERE "id" = N'7'|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · like metacharacters
+  |UPDATE "public"."accounts" SET "Name" = N'100%_[x]' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · glob metacharacters
+  |UPDATE "public"."accounts" SET "Name" = N'*?[a]\\' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · number
+  |UPDATE "public"."accounts" SET "Name" = N'42' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · negative float
+  |UPDATE "public"."accounts" SET "Name" = N'-3.5e10' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · boolean
+  |UPDATE "public"."accounts" SET "Name" = N'true' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · date
+  |UPDATE "public"."accounts" SET "Name" = N'2024-01-02' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · timestamp
+  |UPDATE "public"."accounts" SET "Name" = N'2024-01-02 03:04:05.123' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · hex
+  |UPDATE "public"."accounts" SET "Name" = N'0xDEADbeef' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] plain · long
+  |UPDATE "public"."accounts" SET "Name" = N'01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] null
+  |UPDATE "public"."accounts" SET "Name" = NULL WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] default
+  |UPDATE "public"."accounts" SET "Name" = DEFAULT WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] every name
+  |UPDATE "public"."accounts" SET "id" = N'v', "Name" = N'v', "select" = N'v', "we""ird" = N'v', "back`tick" = N'v', "with space" = N'v', "ümlaut" = N'v', "it's" = N'v', "[x]" = N'v', "a.b" = N'v', "" = N'v', "_id" = N'v' WHERE "id" = N'7'|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] composite key
+  |UPDATE "public"."accounts" SET "Name" = N'v' WHERE "id" = N'7' AND "Region" = N'eu-west ''x'''|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] binary key
+  |UPDATE "public"."accounts" SET "Name" = N'v' WHERE "payload" = N'0xDEADbeef'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation plain
+  |UPDATE "public"."accounts" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation quotes
+  |UPDATE "my ""odd"" schema"."it's `tick` ""dq""" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=false select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation unicode
+  |UPDATE "données"."Ünïcødé 表" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation reserved
+  |UPDATE "select"."order" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation mixed case
+  |UPDATE "Sales"."OrderLines" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation brackets and dots
+  |UPDATE "[dbo]"."a.b" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] relation backslash
+  |UPDATE "back\\slash"."trail\\" SET "Name" = N'v' WHERE "id" = N'7'|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] empty sets
+  (none)
+
+[oracle] empty keys
+  (none)
+
 [mongodb] plain · plain
   |UPDATE "public"."accounts" SET "Name" = "ok" WHERE "id" = "7"|
   = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)

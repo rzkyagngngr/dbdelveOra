@@ -28,7 +28,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
-    PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+    OracleDialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
@@ -81,6 +81,9 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
+            Syntax::Sql if engine.spec().sql.statement_split == StatementSplit::PlSql => {
+                oracle_statements(sql)
+            }
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
@@ -422,11 +425,15 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     let order = match child_of_kind(&anchor, "order_by") {
         Some(_) => String::new(),
         None => {
-            key.iter()
-                .fold("ORDER BY (SELECT NULL)".to_string(), |order, column| {
-                    format!("{order}, {}", spec.quote_identifier(column))
-                })
-                + " "
+            // Oracle reads no `SELECT` without a `FROM`, so the nothing-ordering
+            // subquery names DUAL there. `unpaged` strips both spellings.
+            let seed = match spec.sql.parser_dialect {
+                ParserDialect::Oracle => "ORDER BY (SELECT NULL FROM DUAL)",
+                _ => "ORDER BY (SELECT NULL)",
+            };
+            key.iter().fold(seed.to_string(), |order, column| {
+                format!("{order}, {}", spec.quote_identifier(column))
+            }) + " "
         }
     };
     Some(splice(
@@ -450,10 +457,18 @@ pub fn unpaged(statement: &str) -> String {
         rows.parse::<usize>().ok()?;
         // A sort the user asked for ends in its direction, never in a quoted
         // key column, so one inside a filter's string literal is left alone.
-        let head = head
-            .rsplit_once(" ORDER BY (SELECT NULL)")
-            .filter(|(_, key)| key.is_empty() || (key.starts_with(", ") && key.ends_with('"')))
-            .map_or(head, |(head, _)| head);
+        // Oracle's seed carries its `FROM DUAL`; either spelling is stripped.
+        let head = [
+            " ORDER BY (SELECT NULL FROM DUAL)",
+            " ORDER BY (SELECT NULL)",
+        ]
+        .iter()
+        .find_map(|seed| {
+            head.rsplit_once(seed)
+                .filter(|(_, key)| key.is_empty() || (key.starts_with(", ") && key.ends_with('"')))
+                .map(|(stripped, _)| stripped)
+        })
+        .unwrap_or(head);
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
     unpage().unwrap_or_else(|| statement.to_string())
@@ -3031,6 +3046,161 @@ fn repeats(count: u64) -> Result<(), String> {
     }
 }
 
+/// Oracle's bare words, the positions of its `;`s, and the line ranges of its
+/// `/`s, with strings, quoted names and comments stepped over, so a `;` or a
+/// `/` inside one of those is not read as a terminator. Oracle's strings
+/// double their quotes, `q'[…]'` quotes read to the bracket's pair, and block
+/// comments do not nest.
+fn oracle_scan(text: &str) -> (Vec<Range<usize>>, Vec<usize>, Vec<Range<usize>>) {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
+    let (mut words, mut semicolons, mut slashes) = (Vec::new(), Vec::new(), Vec::new());
+    // A string's end: the quote that no second quote follows, since `''` is a
+    // quote in the text, not its end.
+    let quoted = |rest: &str, quote: char| {
+        let mut end = 1;
+        loop {
+            match rest[end..].find(quote) {
+                Some(found) if rest[end + found + 1..].starts_with(quote) => end += found + 2,
+                Some(found) => break end + found + 1,
+                None => break rest.len(),
+            }
+        }
+    };
+    let mut index = 0;
+    while let Some(c) = text[index..].chars().next() {
+        let rest = &text[index..];
+        index += match c {
+            '\'' => quoted(rest, '\''),
+            '"' => quoted(rest, '"'),
+            '-' if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
+            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+            '/' => {
+                // SQL*Plus's terminator: alone on its line, give or take
+                // whitespace and a trailing comment.
+                let start = text[..index].rfind('\n').map_or(0, |at| at + 1);
+                let end = rest[1..].find('\n').map_or(text.len(), |at| index + 1 + at);
+                let after = rest[1..end - index].trim();
+                if text[start..index].trim().is_empty()
+                    && (after.is_empty() || after.starts_with("--"))
+                {
+                    slashes.push(start..end);
+                }
+                1
+            }
+            ';' => {
+                semicolons.push(index);
+                1
+            }
+            c if is_word(c) => {
+                let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+                // `q` quoting: `q'[…]'` and its bracketed kin, the one word
+                // that opens a string rather than reading as one.
+                if len == 1
+                    && c.eq_ignore_ascii_case(&'q')
+                    && rest[1..].starts_with('\'')
+                    && rest.len() > 2
+                {
+                    let delimiter = rest[2..].chars().next().unwrap_or(' ');
+                    let closer = match delimiter {
+                        '[' => ']',
+                        '(' => ')',
+                        '{' => '}',
+                        '<' => '>',
+                        other => other,
+                    };
+                    let interior = &rest[3..];
+                    match interior.find([closer, '\'']) {
+                        Some(found) => 3 + found + 2,
+                        // A `'` in q's text ends it only paired with the
+                        // bracket; anything shorter is no q-quote at all.
+                        None if delimiter != closer => len,
+                        None => rest.len(),
+                    }
+                } else {
+                    words.push(index..index + len);
+                    len
+                }
+            }
+            c => c.len_utf8(),
+        };
+    }
+    (words, semicolons, slashes)
+}
+
+/// One range per statement of an Oracle buffer. Everything SQL ends at its
+/// `;`, and a PL/SQL unit -- a `CREATE [OR REPLACE]` of a procedure, function,
+/// package, trigger or type, or an anonymous `DECLARE`/`BEGIN` block -- ends
+/// at a `/` alone on its line, since the body's own `;`s are inside it and
+/// nothing else can end it. That is SQL*Plus's convention, and every script
+/// written for one follows it. ponytail: a unit with no `/` before the buffer
+/// ends runs to the end of the buffer, the same answer SQL*Plus gives; the
+/// upgrade path is reading `END` matched against the unit's opening, which
+/// mistakes no well-formed unit and still cannot tell two adjacent anonymous
+/// blocks apart.
+fn oracle_statements(sql: &str) -> Vec<Range<usize>> {
+    let (words, semicolons, slashes) = oracle_scan(sql);
+    let word = |range: &Range<usize>| sql[range.clone()].to_ascii_uppercase();
+    let mut statements = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let start = words[index].start;
+        // The object a `CREATE` writes decides how the statement ends: scan
+        // its modifiers (`OR REPLACE`, `EDITIONABLE` and the rest) and read
+        // the word they reveal. Anything past five words is not Oracle's
+        // spelling, and the statement is SQL's.
+        let mut opening = (index..index + 6).filter_map(|at| words.get(at)).map(word);
+        let first = opening.next();
+        let plsql = match first.as_deref() {
+            Some("DECLARE" | "BEGIN") => true,
+            Some("CREATE") => {
+                let mut object = opening.next();
+                while matches!(
+                    object.as_deref(),
+                    Some("OR" | "REPLACE" | "EDITIONABLE" | "NONEDITIONABLE" | "FORCE")
+                ) {
+                    object = opening.next();
+                }
+                matches!(
+                    object.as_deref(),
+                    Some("PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE")
+                )
+            }
+            _ => false,
+        };
+        let range = if plsql {
+            match slashes.iter().find(|line| line.start > start) {
+                // The `/` ends the unit but is no part of it, as the `;` is
+                // no part of a statement anywhere else.
+                Some(line) => {
+                    let range = start..line.start;
+                    index = words.partition_point(|word| word.end <= line.end);
+                    range
+                }
+                None => {
+                    index = words.len();
+                    start..sql.len()
+                }
+            }
+        } else {
+            match semicolons.iter().find(|at| **at > start) {
+                Some(at) => {
+                    let end = *at;
+                    index = words.partition_point(|word| word.start <= end);
+                    start..end
+                }
+                None => {
+                    index = words.len();
+                    start..sql.len()
+                }
+            }
+        };
+        if let Some(trimmed) = trim_range(sql, range) {
+            statements.push(trimmed);
+        }
+    }
+    statements
+}
+
 /// Every pending row as one `UPDATE`, joined into a single string.
 ///
 /// All-or-nothing, which each engine reaches differently, and
@@ -4990,6 +5160,7 @@ fn parser(dialect: ParserDialect) -> Box<dyn Dialect> {
         ParserDialect::Snowflake => Box::new(SnowflakeDialect {}),
         ParserDialect::MsSql => Box::new(MsSqlDialect {}),
         ParserDialect::ClickHouse => Box::new(ClickHouseDialect {}),
+        ParserDialect::Oracle => Box::new(OracleDialect {}),
     }
 }
 
@@ -8262,6 +8433,96 @@ mod tests {
         queued_texts(sql, &split_reads(engine, sql, &batches, 0..sql.len()))
     }
 
+    fn oracle_split(sql: &str) -> Vec<&str> {
+        Buffer::for_engine(Engine::Oracle, sql)
+            .statements()
+            .iter()
+            .map(|range| &sql[range.clone()])
+            .collect()
+    }
+
+    #[test]
+    fn an_oracle_buffer_splits_plain_sql_at_its_semicolons() {
+        let sql = "SELECT 1 FROM dual;\nSELECT 2 FROM dual;";
+        assert_eq!(
+            oracle_split(sql),
+            vec!["SELECT 1 FROM dual", "SELECT 2 FROM dual"]
+        );
+    }
+
+    #[test]
+    fn an_oracle_procedure_ends_at_its_slash_not_its_semicolons() {
+        let sql = "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual;";
+        let split = oracle_split(sql);
+        assert_eq!(split.len(), 2, "{split:?}");
+        assert!(
+            split[0].starts_with("CREATE OR REPLACE PROCEDURE"),
+            "{split:?}"
+        );
+        assert!(split[0].contains("NULL;"), "{split:?}");
+        assert!(!split[0].contains('/'), "{split:?}");
+        assert_eq!(split[1], "SELECT 1 FROM dual");
+    }
+
+    #[test]
+    fn an_oracle_anonymous_block_is_one_statement() {
+        let sql = "BEGIN\n  NULL;\nEND;\n/\nBEGIN\n  NULL;\nEND;\n/";
+        assert_eq!(oracle_split(sql).len(), 2);
+    }
+
+    #[test]
+    fn an_oracle_package_spec_and_body_are_two_units() {
+        let sql = "CREATE OR REPLACE PACKAGE pkg IS\n  PROCEDURE p;\nEND pkg;\n/\n\nCREATE OR REPLACE PACKAGE BODY pkg IS\n  PROCEDURE p IS\n  BEGIN\n    NULL;\n  END p;\nEND pkg;\n/";
+        let split = oracle_split(sql);
+        assert_eq!(split.len(), 2, "{split:?}");
+        assert!(split[0].contains("PACKAGE pkg"), "{split:?}");
+        assert!(split[1].contains("PACKAGE BODY"), "{split:?}");
+    }
+
+    #[test]
+    fn an_oracle_create_table_is_not_plsql() {
+        // `type` in a column list is not the object a CREATE writes: the word
+        // the modifiers reveal decides, and TABLE is none of them.
+        let sql = "CREATE TABLE t (x NUMBER, y VARCHAR2(10)); SELECT 1 FROM dual;";
+        assert_eq!(oracle_split(sql).len(), 2);
+    }
+
+    #[test]
+    fn an_oracle_trigger_holds_its_body() {
+        let sql = "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW\nBEGIN\n  :NEW.id := 1;\nEND;\n/";
+        assert_eq!(oracle_split(sql).len(), 1);
+    }
+
+    #[test]
+    fn an_oracle_q_quote_hides_its_semicolons_and_slashes() {
+        let sql = "SELECT q'[a;b]' FROM dual;\nSELECT q'{/\n/}' FROM dual;";
+        assert_eq!(
+            oracle_split(sql),
+            vec!["SELECT q'[a;b]' FROM dual", "SELECT q'{/\n/}' FROM dual"]
+        );
+    }
+
+    #[test]
+    fn an_oracle_string_or_comment_semicolon_ends_nothing() {
+        let sql = "SELECT ';' FROM dual -- ;\nWHERE x = 1;\n/* ; */\nSELECT 2 FROM dual;";
+        let split = oracle_split(sql);
+        assert_eq!(split.len(), 2, "{split:?}");
+    }
+
+    #[test]
+    fn an_oracle_slash_in_a_select_is_division_not_a_terminator() {
+        let sql = "SELECT 1 / 2 FROM dual;\nSELECT 3 FROM dual;";
+        assert_eq!(oracle_split(sql).len(), 2);
+    }
+
+    #[test]
+    fn an_oracle_unit_without_a_slash_runs_to_the_end() {
+        // SQL*Plus's answer too: the buffer itself is the boundary.
+        let sql = "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  NULL;\nEND;";
+        let split = oracle_split(sql);
+        assert_eq!(split.len(), 1, "{split:?}");
+    }
+
     #[test]
     fn a_sql_server_batch_of_plain_reads_splits_into_its_statements() {
         let sql = "SELECT 1 AS a;\nSELECT [b] FROM t WHERE n = '@x #y';";
@@ -8497,10 +8758,12 @@ mod tests {
             "BEGIN SELECT 1; SELECT 2; END",
             "SELECT 1\nGO\nSELECT 2",
         ] {
-            for engine in Engine::ALL
-                .into_iter()
-                .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
-            {
+            for engine in Engine::ALL.into_iter().filter(|e| {
+                !matches!(
+                    e,
+                    Engine::SqlServer | Engine::Oracle | Engine::MongoDb | Engine::Redis
+                )
+            }) {
                 assert_eq!(
                     Buffer::for_engine(engine, sql).statements(),
                     Buffer::parse(sql).statements(),
@@ -10946,8 +11209,25 @@ mod tests {
                  ORDER BY \"id\" DESC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY"
             )
         );
+        // Oracle pages the same way, since `OFFSET … FETCH` is its spelling too.
+        let oracle_sorted = with_order_by(
+            Engine::Oracle,
+            "SELECT * FROM \"dbo\".\"accounts\" WHERE \"name\" LIKE N'%a[%]%' LIMIT 10 OFFSET 20",
+            &[SortKey::new("\"id\"", false)],
+        )
+        .unwrap();
+        assert_eq!(
+            paged(Engine::Oracle, &oracle_sorted, &[]).as_deref(),
+            Some(
+                "SELECT * FROM \"dbo\".\"accounts\" WHERE \"name\" LIKE N'%a[%]%' \
+                 ORDER BY \"id\" DESC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY"
+            )
+        );
         // Every other engine runs the statement the gate read, unchanged.
-        for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::SqlServer) {
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|e| !matches!(e, Engine::SqlServer | Engine::Oracle))
+        {
             assert_eq!(
                 paged(engine, &sorted, &[]).as_deref(),
                 Some(sorted.as_str()),

@@ -37,6 +37,8 @@ mod mssql;
 mod mysql;
 mod mysql_roles;
 pub(crate) mod odbc_string;
+mod oracle;
+pub(crate) mod oracle_debug;
 mod password_command;
 pub(crate) mod plugin;
 mod postgres;
@@ -82,6 +84,8 @@ pub use ssh::askpass;
 
 pub use aws::aws_profiles;
 pub use mongo::{AWS_NEEDS_TLS, MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
+pub use oracle::OracleConfig;
+pub use oracle_debug::{DebugPosition, DebugStep};
 pub use postgres::PostgresConfig;
 pub use snowflake::{SnowflakeConfig, account_identifier, normalize_host};
 #[cfg(test)]
@@ -398,6 +402,7 @@ pub enum Engine {
     Snowflake,
     ClickHouse,
     SqlServer,
+    Oracle,
     MongoDb,
     Redis,
     /// SQL with no dialect of its own, reached through a plugin. No built-in
@@ -533,6 +538,7 @@ impl Engine {
             Self::Snowflake => &spec::SNOWFLAKE,
             Self::ClickHouse => &spec::CLICKHOUSE,
             Self::SqlServer => &spec::SQL_SERVER,
+            Self::Oracle => &spec::ORACLE,
             Self::MongoDb => &spec::MONGODB,
             Self::Redis => &spec::REDIS,
             Self::Generic => &spec::GENERIC,
@@ -565,7 +571,7 @@ impl Engine {
     }
 
     /// Presentation order, which is the order the form's chips appear in.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Postgres,
         Self::MySql,
         Self::MariaDb,
@@ -575,6 +581,7 @@ impl Engine {
         Self::Snowflake,
         Self::ClickHouse,
         Self::SqlServer,
+        Self::Oracle,
         Self::MongoDb,
         Self::Redis,
         Self::Generic,
@@ -670,6 +677,13 @@ impl Engine {
         self.spec().resolves_srv
     }
 
+    /// Whether the connect string may name the database by SID rather than by
+    /// service, which the form offers as a toggle. Oracle is the one engine
+    /// that connects both ways.
+    pub fn connects_by_sid(self) -> bool {
+        matches!(self, Engine::Oracle)
+    }
+
     /// What `mode` is spelled as here, or `None` where the engine has no such
     /// mode. Returned as a prefix because that is the whole of the difference:
     /// the statement it is put in front of is the user's, unchanged.
@@ -742,9 +756,12 @@ impl Engine {
             Self::Sqlite => PlanBasis::NONE,
             // Never asked for a plan: `explain_prefix` is `None` for each of
             // these.
-            Self::Turso | Self::DuckDb | Self::Snowflake | Self::SqlServer | Self::Redis => {
-                PlanBasis::NONE
-            }
+            Self::Turso
+            | Self::DuckDb
+            | Self::Snowflake
+            | Self::SqlServer
+            | Self::Redis
+            | Self::Oracle => PlanBasis::NONE,
             // `executionStats` stages carry `executionTimeMillisEstimate`, whole
             // milliseconds that are estimates, and `queryPlanner` carries no
             // number a node could be weighed by.
@@ -786,6 +803,7 @@ impl Engine {
             | Self::MySql
             | Self::MariaDb
             | Self::SqlServer
+            | Self::Oracle
             | Self::MongoDb => true,
             Self::Turso | Self::Snowflake | Self::ClickHouse | Self::Redis | Self::Generic => false,
         }
@@ -825,6 +843,9 @@ impl Engine {
             // Its spec says `transactions: false`: no statement opens one that
             // a later submission could close, so there is nothing to drive.
             Self::ClickHouse => None,
+            // Oracle's transactions open implicitly on the first statement;
+            // there is no `BEGIN` to write into the buffer.
+            Self::Oracle => None,
             // A plugin's server is not known to read `BEGIN` as opening a
             // transaction (Db2 has no such statement), so none is driven.
             Self::Generic => None,
@@ -1074,6 +1095,7 @@ impl Engine {
             | Self::Snowflake
             | Self::ClickHouse
             | Self::SqlServer
+            | Self::Oracle
             | Self::Generic => false,
         }
     }
@@ -1746,6 +1768,9 @@ pub enum ConnectionConfig {
     },
     Snowflake(SnowflakeConfig),
     ClickHouse(ServerConfig),
+    /// The `database` field is the service name, or the SID when
+    /// [`oracle::OracleConfig::sid`] is set.
+    Oracle(OracleConfig),
     MongoDb(MongoConfig),
     /// `database` is the database's number, blank for 0.
     Redis(ServerConfig),
@@ -1858,6 +1883,7 @@ impl ConnectionConfig {
             Self::DuckDb { .. } => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::ClickHouse(_) => Engine::ClickHouse,
+            Self::Oracle(_) => Engine::Oracle,
             Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
             Self::External(external) => external.speaks,
@@ -1887,6 +1913,7 @@ impl ConnectionConfig {
     pub fn server(&self) -> Option<&ServerConfig> {
         match self {
             Self::Postgres(PostgresConfig { server, .. })
+            | Self::Oracle(OracleConfig { server, .. })
             | Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
@@ -1911,6 +1938,7 @@ impl ConnectionConfig {
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => Some(server),
+            Self::Oracle(oracle) => Some(&mut oracle.server),
             Self::MongoDb(mongo) => Some(&mut mongo.server),
             Self::Sqlite { .. }
             | Self::Turso { .. }
@@ -2032,6 +2060,7 @@ impl ConnectionConfig {
             | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server) => server.database = name,
+            Self::Oracle(oracle) => oracle.server.database = name,
             Self::MongoDb(mongo) => mongo.set_database(name),
             Self::Snowflake(account) => account.set_database(name),
             // Listed as `db3`, stored as the number a URL's path holds.
@@ -2126,6 +2155,7 @@ impl ConnectionConfig {
             Engine::MongoDb => mongo::config_from_url(url).map(Self::MongoDb),
             Engine::Redis => redis::config_from_url(url).map(Self::Redis),
             Engine::ClickHouse => server_from_url(url, "ClickHouse").map(Self::ClickHouse),
+            Engine::Oracle => oracle::config_from_url(url).map(Self::Oracle),
             Engine::Sqlite => sqlite::path_from_url(url).map(|path| Self::Sqlite {
                 path,
                 // A URL has nowhere to say it; the form is where it is set.
@@ -2155,6 +2185,7 @@ impl ConnectionConfig {
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.statement_timeout,
+            Self::Oracle(oracle) => oracle.server.statement_timeout,
             Self::MongoDb(mongo) => mongo.server.statement_timeout,
             Self::Sqlite {
                 statement_timeout, ..
@@ -2177,6 +2208,7 @@ impl ConnectionConfig {
     pub fn with_statement_timeout(mut self, seconds: u32) -> Self {
         match &mut self {
             Self::Postgres(PostgresConfig { server, .. })
+            | Self::Oracle(OracleConfig { server, .. })
             | Self::MySql(server)
             | Self::MariaDb(server)
             | Self::SqlServer(server)
@@ -2242,6 +2274,7 @@ impl ConnectionConfig {
                 found.name(&self.endpoint());
             }
             Self::MySql(server)
+            | Self::Oracle(OracleConfig { server, .. })
             | Self::MariaDb(server)
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
@@ -2366,6 +2399,12 @@ impl ConnectionConfig {
                 server.database.clone(),
                 server.user.clone(),
             ],
+            Self::Oracle(oracle) => vec![
+                oracle.server.endpoint(),
+                oracle.server.database.clone(),
+                oracle.server.user.clone(),
+                oracle.sid.to_string(),
+            ],
             Self::MongoDb(mongo) => vec![
                 mongo.server.endpoint(),
                 mongo.server.database.clone(),
@@ -2419,6 +2458,7 @@ impl ConnectionConfig {
             | Self::SqlServer(server)
             | Self::ClickHouse(server)
             | Self::Redis(server) => server.endpoint(),
+            Self::Oracle(oracle) => oracle.server.endpoint(),
             Self::MongoDb(mongo) => mongo.endpoint(),
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => path.clone(),
             Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
@@ -2552,11 +2592,16 @@ impl Identifying {
     }
 }
 
+/// A compiled object's status and its compiler errors as the server records
+/// them: the object's own name first, then its line, position and message.
+pub(crate) type CompileErrors = (String, Vec<(String, u32, u32, String)>);
+
 /// A live connection. Cloneable so a background task can take one without
 /// borrowing the view.
 #[derive(Clone)]
 pub enum Connection {
     Postgres(postgres::Connection),
+    Oracle(oracle::Connection),
     /// MariaDB's too: one driver, which holds the engine it was opened for.
     MySql(mysql::Connection),
     SqlServer(mssql::Connection),
@@ -2571,6 +2616,94 @@ pub enum Connection {
 }
 
 impl Connection {
+    /// Two fresh sessions beside this one, for a debug run's target and
+    /// debugger: both must be open at once, the target executing while the
+    /// debugger waits on it. Oracle's probe is the only debugging dbdelve
+    /// speaks; every other engine answers unsupported.
+    pub fn debug_alongside(&self) -> Result<(Connection, Connection), DbError> {
+        match self {
+            Connection::Oracle(oracle) => {
+                let target = oracle.alongside()?;
+                let debugger = oracle.alongside()?;
+                Ok((Connection::Oracle(target), Connection::Oracle(debugger)))
+            }
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
+    /// `ALTER <type> x COMPILE DEBUG` — see `oracle_debug` for what it is.
+    pub fn compile_debug(
+        &self,
+        schema: &str,
+        kind: RoutineKind,
+        name: &str,
+    ) -> Result<(), DbError> {
+        match self {
+            Self::Oracle(connection) => connection.compile_debug(schema, kind, name),
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
+    /// See `oracle_debug::Connection::debug_initialize`.
+    pub fn debug_initialize(&self) -> Result<String, DbError> {
+        match self {
+            Self::Oracle(connection) => connection.debug_initialize(),
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
+    /// See `oracle_debug::Connection::debug_attach`.
+    pub fn debug_attach(&self, session_id: &str) -> Result<(), DbError> {
+        match self {
+            Self::Oracle(connection) => connection.debug_attach(session_id),
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
+    /// See `oracle_debug::Connection::debug_synchronize`.
+    #[allow(clippy::type_complexity)]
+    /// Detach the debugger session from its target, where the engine
+    /// debugs at all. A no-op answer everywhere else: the caller drops the
+    /// session right after either way.
+    pub fn debug_detach(&self) {
+        if let Self::Oracle(connection) = self {
+            connection.debug_detach();
+        }
+    }
+
+    pub fn debug_synchronize(&self) -> Result<Result<DebugPosition, String>, DbError> {
+        match self {
+            Self::Oracle(connection) => connection.debug_synchronize(),
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
+    /// See `oracle_debug::Connection::debug_continue`.
+    #[allow(clippy::type_complexity)]
+    pub fn debug_continue(
+        &self,
+        step: DebugStep,
+    ) -> Result<Result<DebugPosition, String>, DbError> {
+        match self {
+            Self::Oracle(connection) => connection.debug_continue(step),
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
+    /// See `oracle_debug::Connection::debug_breakpoint_set`.
+    pub fn debug_breakpoint_set(
+        &self,
+        owner: &str,
+        name: &str,
+        kind: RoutineKind,
+        line: i64,
+    ) -> Result<(i64, Option<String>), DbError> {
+        match self {
+            Self::Oracle(connection) => connection.debug_breakpoint_set(owner, name, kind, line),
+            _ => Err(plain_error("Debugging is supported on Oracle only.".into())),
+        }
+    }
+
     pub fn open(config: ConnectionConfig) -> Result<Self, DbError> {
         tunnel::selected(
             config.ssh(),
@@ -2613,6 +2746,7 @@ impl Connection {
             ConnectionConfig::Snowflake(account) => {
                 snowflake::Connection::open(&account).map(Self::Snowflake)
             }
+            ConnectionConfig::Oracle(oracle) => oracle::Connection::open(&oracle).map(Self::Oracle),
             ConnectionConfig::ClickHouse(server) => {
                 clickhouse::Connection::open(&server).map(Self::ClickHouse)
             }
@@ -2743,6 +2877,7 @@ impl Connection {
     ) -> Result<QueryResult, DbError> {
         match self {
             Self::Postgres(connection) => connection.query(sql, fetch),
+            Self::Oracle(connection) => connection.query(sql, fetch),
             Self::MySql(connection) => connection.query(sql, fetch),
             Self::SqlServer(connection) => connection.query(sql, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
@@ -2969,6 +3104,7 @@ impl Connection {
                     connection.apply_verified(steps, &proceed, bound.is_some())
                 }
                 Self::SqlServer(connection) => connection.apply_verified(steps, &proceed),
+                Self::Oracle(connection) => connection.apply_verified(steps, &proceed),
                 // Each statement registers its own run in `cancel`, as `query`
                 // does, so this arm never asks `proceed`.
                 Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
@@ -3009,6 +3145,7 @@ impl Connection {
             }
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
+            Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
@@ -3052,6 +3189,7 @@ impl Connection {
             Self::Snowflake(_) | Self::MongoDb(_) => Ok(self.clone()),
             Self::ClickHouse(connection) => Ok(Self::ClickHouse(connection.apart())),
             Self::Postgres(connection) => connection.alongside().map(Self::Postgres),
+            Self::Oracle(connection) => connection.alongside().map(Self::Oracle),
             Self::MySql(connection) => connection.alongside().map(Self::MySql),
             Self::SqlServer(connection) => Ok(Self::SqlServer(connection.alongside())),
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
@@ -3125,9 +3263,9 @@ impl Connection {
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::Sqlite(_) | Self::Turso(_) | Self::External(_) => Err(plain_error(
-                "This connection has no other database to open a session on.".into(),
-            )),
+            Self::Sqlite(_) | Self::Turso(_) | Self::Oracle(_) | Self::External(_) => Err(
+                plain_error("This connection has no other database to open a session on.".into()),
+            ),
         }
     }
 
@@ -3146,6 +3284,7 @@ impl Connection {
             Self::SqlServer(connection) => connection.with_startup(statements).map(Self::SqlServer),
             Self::Turso(connection) => connection.with_startup(statements).map(Self::Turso),
             Self::DuckDb(connection) => connection.with_startup(statements).map(Self::DuckDb),
+            Self::Oracle(connection) => connection.with_startup(statements).map(Self::Oracle),
             other if statements.is_empty() => Ok(other),
             _ => Err(plain_error(
                 "This connection runs no startup script.".into(),
@@ -3231,6 +3370,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::DuckDb(_)
+            | Self::Oracle(_)
             | Self::MongoDb(_) => self.query(
                 sql,
                 cancel,
@@ -3257,6 +3397,7 @@ impl Connection {
     pub fn catalog(&self, shown: &Shown) -> Result<Catalog, DbError> {
         let catalog = match self {
             Self::Postgres(connection) => connection.catalog(),
+            Self::Oracle(connection) => connection.catalog(shown),
             Self::MySql(connection) => connection.catalog(shown),
             Self::SqlServer(connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
@@ -3283,6 +3424,7 @@ impl Connection {
         }
         let catalog = match self {
             Self::Postgres(connection) => connection.catalog(),
+            Self::Oracle(connection) => connection.catalog(shown),
             Self::MySql(connection) => connection.catalog_cancellable(shown, cancel),
             Self::SqlServer(connection) => connection.catalog_cancellable(cancel),
             Self::Sqlite(connection) => connection.catalog(),
@@ -3310,6 +3452,7 @@ impl Connection {
         let catalog = match self {
             Self::MySql(connection) => connection.schema_relations_cancellable(schema, cancel),
             Self::Postgres(_)
+            | Self::Oracle(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
@@ -3352,6 +3495,7 @@ impl Connection {
                 || connection.sequences_cancellable(cancel),
             ),
             Self::Sqlite(connection) => connection.routines(),
+            Self::Oracle(connection) => connection.routines(shown),
             Self::Turso(connection) => connection.routines(),
             Self::DuckDb(connection) => {
                 with_sequences(Engine::DuckDb, connection.routines(), || {
@@ -3385,6 +3529,7 @@ impl Connection {
         }
         match self {
             Self::Postgres(connection) => connection.sizes(),
+            Self::Oracle(connection) => connection.sizes_of(&[schema.to_string()]),
             Self::MySql(connection) => {
                 connection.sizes_of_cancellable(&[schema.to_string()], cancel)
             }
@@ -3414,6 +3559,7 @@ impl Connection {
             Self::Postgres(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
+            Self::Oracle(connection) => connection.structure(schema, relation),
             Self::MySql(connection) => connection.structure_cancellable(schema, relation, cancel),
             Self::SqlServer(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
@@ -3468,6 +3614,7 @@ impl Connection {
                 })
             }
             Self::ClickHouse(_) => Ok(Catalog::default()),
+            Self::Oracle(connection) => connection.routines(shown),
             Self::MongoDb(connection) => connection.routines(),
             Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
@@ -3492,6 +3639,7 @@ impl Connection {
             Self::Postgres(connection) => connection.sizes(),
             Self::MySql(connection) => connection.sizes(shown),
             Self::MongoDb(connection) => connection.sizes(),
+            Self::Oracle(connection) => connection.sizes(shown),
             Self::SqlServer(_)
             | Self::Sqlite(_)
             | Self::Turso(_)
@@ -3518,6 +3666,7 @@ impl Connection {
             | Self::DuckDb(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
+            | Self::Oracle(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
             | Self::External(_) => Ok(Catalog::default()),
@@ -3532,6 +3681,7 @@ impl Connection {
     pub fn sizes_of(&self, schemas: &[String]) -> Result<Sizes, DbError> {
         match self {
             Self::MySql(connection) => connection.sizes_of(schemas),
+            Self::Oracle(connection) => connection.sizes_of(schemas),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
@@ -3562,6 +3712,7 @@ impl Connection {
     fn incoming_keys(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         match self {
             Self::Postgres(connection) => connection.references(schema, relation),
+            Self::Oracle(connection) => connection.references(schema, relation),
             Self::MySql(connection) => connection.references(schema, relation),
             Self::SqlServer(connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
@@ -3581,6 +3732,7 @@ impl Connection {
     pub fn databases(&self, engine: Engine, shown: &Shown) -> Result<Databases, DbError> {
         let mut databases = match self {
             Self::Postgres(connection) => connection.databases(),
+            Self::Oracle(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases(),
             Self::SqlServer(connection) => connection.databases(),
             Self::MongoDb(connection) => connection.databases(),
@@ -3610,6 +3762,7 @@ impl Connection {
         match self {
             Self::MySql(connection) => connection.catalog_databases(),
             Self::ClickHouse(connection) => connection.catalog_databases(),
+            Self::Oracle(connection) => connection.catalog_databases(),
             Self::Postgres(_)
             | Self::SqlServer(_)
             | Self::Sqlite(_)
@@ -3719,6 +3872,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.structure(schema, relation),
             Self::Snowflake(connection) => connection.structure(schema, relation),
             Self::ClickHouse(connection) => connection.structure(schema, relation),
+            Self::Oracle(connection) => connection.structure(schema, relation),
             Self::MongoDb(connection) => connection.structure(schema, relation),
             Self::Redis(connection) => connection.structure(schema, relation),
             Self::External(connection) => connection.structure(schema, relation),
@@ -3758,9 +3912,9 @@ impl Connection {
             Self::Turso(connection) => connection.schema_graph(schemas),
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
-            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
-                "This engine declares no foreign keys to draw.".into(),
-            )),
+            Self::ClickHouse(_) | Self::Oracle(_) | Self::MongoDb(_) | Self::Redis(_) => Err(
+                plain_error("This engine declares no foreign keys to draw.".into()),
+            ),
             Self::External(connection) => connection.schema_graph(schemas),
         }
     }
@@ -3845,6 +3999,7 @@ impl Connection {
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
         match self {
             Self::Postgres(connection) => connection.ddl(schema, relation, kind),
+            Self::Oracle(connection) => connection.ddl(schema, relation, kind),
             Self::MySql(connection) => connection.ddl(schema, relation),
             Self::SqlServer(connection) => connection.ddl(schema, relation, kind),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
@@ -3872,6 +4027,7 @@ impl Connection {
         }
         match self {
             Self::Postgres(connection) => connection.references(schema, relation),
+            Self::Oracle(connection) => connection.references(schema, relation),
             Self::MySql(connection) => connection.references_cancellable(schema, relation, cancel),
             Self::SqlServer(connection) => {
                 connection.references_cancellable(schema, relation, cancel)
@@ -3898,6 +4054,7 @@ impl Connection {
         }
         let mut databases = match self {
             Self::Postgres(connection) => connection.databases(),
+            Self::Oracle(connection) => connection.databases(),
             Self::MySql(connection) => connection.databases_cancellable(cancel),
             Self::SqlServer(connection) => connection.databases_cancellable(cancel),
             Self::MongoDb(connection) => connection.databases(),
@@ -3924,6 +4081,7 @@ impl Connection {
         }
         match self {
             Self::Postgres(connection) => connection.ddl(schema, relation, kind),
+            Self::Oracle(connection) => connection.ddl(schema, relation, kind),
             Self::MySql(connection) => connection.ddl_cancellable(schema, relation, cancel),
             Self::SqlServer(connection) => {
                 connection.ddl_cancellable(schema, relation, kind, cancel)
@@ -3945,6 +4103,114 @@ impl Connection {
         }
     }
 
+    /// The object's own source, read when its tab opens where the catalog
+    /// does not carry it — Oracle's, whose `DBMS_METADATA` read is one round
+    /// trip per object, too slow for the listing pass. Every engine whose
+    /// catalog carries definitions answers empty, and the tab keeps what the
+    /// catalog read.
+    pub fn routine_ddl(
+        &self,
+        schema: &str,
+        kind: RoutineKind,
+        name: &str,
+    ) -> Result<String, DbError> {
+        match self {
+            Self::Oracle(connection) => connection.routine_ddl(schema, kind, name),
+            Self::Postgres(_)
+            | Self::MySql(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok(String::new()),
+        }
+    }
+
+    /// The routine's parameters in call order. Empty on the engines whose
+    /// routines do not run here, which is every one but Oracle so far.
+    pub fn routine_arguments(
+        &self,
+        schema: &str,
+        kind: RoutineKind,
+        name: &str,
+    ) -> Result<Vec<RoutineArgument>, DbError> {
+        match self {
+            Self::Oracle(connection) => connection.routine_arguments(schema, kind, name),
+            Self::Postgres(_)
+            | Self::MySql(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Run the procedure or function with the arguments given, reading back
+    /// its `OUT` values and `DBMS_OUTPUT` text. Only Oracle answers; the
+    /// other engines' routines do not run here yet.
+    pub fn execute_routine(
+        &self,
+        schema: &str,
+        kind: RoutineKind,
+        name: &str,
+        arguments: &[RoutineArgument],
+        inputs: &[String],
+    ) -> Result<RoutineRun, DbError> {
+        match self {
+            Self::Oracle(connection) => {
+                connection.execute_routine(schema, kind, name, arguments, inputs)
+            }
+            Self::Postgres(_)
+            | Self::MySql(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => Err(plain_error(
+                "Running a routine is offered on Oracle only so far.".into(),
+            )),
+        }
+    }
+
+    /// The object's compile status and errors as the engine records them, for
+    /// the object tab's compile surface. `Ok` empty on every engine that
+    /// records neither: the surface then shows only what the compile run
+    /// itself answered.
+    pub fn compile_errors(
+        &self,
+        schema: &str,
+        kind: RoutineKind,
+        name: &str,
+    ) -> Result<CompileErrors, DbError> {
+        match self {
+            Self::Oracle(connection) => connection.compile_errors(schema, kind, name),
+            Self::Postgres(_)
+            | Self::MySql(_)
+            | Self::SqlServer(_)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::DuckDb(_)
+            | Self::Snowflake(_)
+            | Self::ClickHouse(_)
+            | Self::MongoDb(_)
+            | Self::Redis(_)
+            | Self::External(_) => Ok((String::new(), Vec::new())),
+        }
+    }
+
     /// The statement that would create the sequence `schema.name`, for
     /// reading: nothing dbdelve does runs it, and no current value is read.
     /// Apart from [`Self::ddl`], which takes a [`RelationKind`] a sequence is
@@ -3956,6 +4222,7 @@ impl Connection {
             Self::SqlServer(connection) => connection.sequence_ddl(schema, name),
             Self::DuckDb(connection) => connection.sequence_ddl(schema, name),
             Self::Snowflake(connection) => connection.sequence_ddl(schema, name),
+            Self::Oracle(connection) => connection.sequence_ddl(schema, name),
             Self::Sqlite(_)
             | Self::Turso(_)
             | Self::ClickHouse(_)
@@ -4024,7 +4291,11 @@ impl Connection {
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
         let stops_alongside = !matches!(
             self,
-            Self::Snowflake(_) | Self::ClickHouse(_) | Self::MongoDb(_) | Self::External(_)
+            Self::Snowflake(_)
+                | Self::ClickHouse(_)
+                | Self::Oracle(_)
+                | Self::MongoDb(_)
+                | Self::External(_)
         );
         if let Some(Some(sent)) = cancel.stop_alongside(|alongside| {
             stops_alongside.then(|| {
@@ -4046,6 +4317,9 @@ impl Connection {
             Self::Snowflake(connection) => connection.cancel(cancel),
             Self::ClickHouse(connection) => connection.cancel(cancel),
             Self::MongoDb(connection) => connection.cancel(cancel),
+            // Answers with what the beta driver cannot do rather than
+            // pretending the statement stopped.
+            Self::Oracle(connection) => connection.cancel(),
             Self::Redis(connection) => connection.cancel(),
             Self::External(connection) => connection.cancel(cancel),
         }
@@ -4062,6 +4336,7 @@ impl Connection {
         match self {
             Self::Postgres(connection) => connection.is_lost(),
             Self::MySql(connection) => connection.is_lost(),
+            Self::Oracle(connection) => connection.is_lost(),
             Self::External(connection) => connection.is_lost(),
             Self::SqlServer(_)
             | Self::Sqlite(_)
@@ -4087,6 +4362,7 @@ impl Connection {
         match self {
             Self::Postgres(connection) => connection.ping(idle),
             Self::MySql(connection) => connection.ping(),
+            Self::Oracle(connection) => connection.ping(),
             Self::SqlServer(connection) => connection.ping(idle),
             Self::Redis(connection) => connection.ping(),
             Self::Sqlite(_)
@@ -4122,6 +4398,7 @@ impl Connection {
             Self::DuckDb(_) => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::ClickHouse(_) => Engine::ClickHouse,
+            Self::Oracle(_) => Engine::Oracle,
             Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
             Self::External(connection) => connection.speaks(),
@@ -4529,6 +4806,13 @@ pub struct Relation {
 pub enum RoutineKind {
     Function,
     Procedure,
+    // Oracle-only so far: the kind's object types exist on other engines
+    // (a Postgres trigger, a SQL Server job), but only Oracle's catalog
+    // reads them as routines. One editing surface serves them all, so the
+    // kind stays here rather than per engine.
+    Package,
+    Trigger,
+    Job,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4539,6 +4823,38 @@ pub struct Routine {
     pub result_type: String,
     pub language: String,
     pub definition: String,
+}
+
+/// A routine's parameter as the dictionary describes it. `In` and `InOut`
+/// are the form's inputs; `Out` and `InOut` are read back after the run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutineArgument {
+    pub name: String,
+    pub position: usize,
+    pub direction: RoutineDirection,
+    pub data_type: String,
+    pub defaulted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutineDirection {
+    In,
+    Out,
+    InOut,
+    /// A function's return, the `POSITION` 0 row the dictionary gives no
+    /// name. It is read back, never input.
+    Return,
+}
+
+/// What a routine's run hands back: every `OUT` and `IN OUT` parameter's
+/// value as rendered text, in argument order, and whatever the run wrote to
+/// `DBMS_OUTPUT`.
+#[derive(Clone, Debug)]
+pub struct RoutineRun {
+    /// `None` is the server's NULL, told apart from an empty string.
+    pub outs: Vec<(String, Option<String>)>,
+    pub output: String,
+    pub elapsed: std::time::Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7420,6 +7736,7 @@ mod tests {
                         | Engine::MySql
                         | Engine::MariaDb
                         | Engine::SqlServer
+                        | Engine::Oracle
                         | Engine::MongoDb
                 ),
                 "{engine:?}"
@@ -8449,16 +8766,26 @@ mod tests {
         );
         assert_eq!(Engine::MySql.quote_identifier("odd`name"), "`odd``name`");
 
-        for engine in Engine::ALL
-            .into_iter()
-            .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
-        {
+        for engine in Engine::ALL.into_iter().filter(|e| {
+            !matches!(
+                e,
+                Engine::SqlServer | Engine::Oracle | Engine::MongoDb | Engine::Redis
+            )
+        }) {
             assert_eq!(
                 engine.quote_literal("odd'value"),
                 "'odd''value'",
                 "{engine:?}"
             );
         }
+        // SQL Server's and Oracle's literals carry the national-charset
+        // prefix, since a bare one is converted to the database's code page
+        // first and a character it lacks arrives as `?`.
+        assert_eq!(
+            Engine::SqlServer.quote_literal("odd'value"),
+            "N'odd''value'"
+        );
+        assert_eq!(Engine::Oracle.quote_literal("odd'value"), "N'odd''value'");
         // A redis-cli word: bare where it can be, else double-quoted.
         assert_eq!(Engine::Redis.quote_literal("odd'value"), "\"odd'value\"");
         assert_eq!(Engine::Redis.quote_identifier("user:1"), "user:1");
@@ -9075,6 +9402,7 @@ mod tests {
                     | Engine::Snowflake
                     | Engine::DuckDb
                     | Engine::MariaDb
+                    | Engine::Oracle
             );
             assert_eq!(
                 Target::built_in(engine).abilities().lists_sequences,

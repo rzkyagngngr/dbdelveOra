@@ -85,6 +85,15 @@ pub(super) fn mongo(server: ServerConfig) -> ConnectionConfig {
     })
 }
 
+/// An imported Oracle profile connects by service name; a SID is chosen in
+/// the form afterwards, where the toggle is.
+pub(super) fn oracle(server: ServerConfig) -> ConnectionConfig {
+    ConnectionConfig::Oracle(crate::db::OracleConfig {
+        server,
+        ..crate::db::OracleConfig::default()
+    })
+}
+
 /// A connection string a client stored where it keeps a host or a URL, with
 /// the login it kept elsewhere put in where the string has none.
 pub(super) fn mongo_url(url: &str, user: &str, password: &str) -> Result<ConnectionConfig, String> {

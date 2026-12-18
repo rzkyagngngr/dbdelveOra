@@ -1,5 +1,6 @@
 ---
 source: src/sql_snapshots.rs
+assertion_line: 267
 ---
 
 [postgres] mixed bracketed
@@ -384,6 +385,44 @@ source: src/sql_snapshots.rs
   = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
 
 [mssql] empty
+  error: |There are no edits to apply.|
+
+[oracle] mixed bracketed
+  |DELETE FROM "public"."accounts" WHERE "id" = N'7';|
+  |DELETE FROM "public"."accounts" WHERE "id" = N'8';|
+  |UPDATE "public"."accounts" SET "Name" = N'it''s' WHERE "id" = N'5';|
+  |UPDATE "public"."accounts" SET "Name" = N'it''s' WHERE "id" = N'6';|
+  |INSERT INTO "public"."accounts" ("id", "Name") VALUES (N'9', N'a');|
+  |INSERT INTO "public"."accounts" ("id", "Name") VALUES (N'10', N'b');|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] one delete
+  |DELETE FROM "public"."accounts" WHERE "id" = N'7';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] one update
+  |UPDATE "public"."accounts" SET "Name" = N'it''s' WHERE "id" = N'5';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] one insert
+  |INSERT INTO "public"."accounts" ("id", "Name") VALUES (N'9', N'a');|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] marks only
+  |DELETE FROM "public"."accounts" WHERE "id" = N'7';|
+  |DELETE FROM "public"."accounts" WHERE "id" = N'8';|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] adds only
+  |INSERT INTO "public"."accounts" ("id", "Name") VALUES (N'9', N'a');|
+  |INSERT INTO "public"."accounts" ("id", "Name") VALUES (N'10', N'b');|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] an insert holding a null
+  |INSERT INTO "public"."accounts" ("id", "Name") VALUES (N'9', NULL);|
+  = write_on=true select=false classify=ReadWrite [] gate ro=Some(Upgrade(ReadWrite)) rw=None full=None
+
+[oracle] empty
   error: |There are no edits to apply.|
 
 [generic] mixed bracketed

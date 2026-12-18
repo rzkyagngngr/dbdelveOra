@@ -12,3 +12,10 @@
 [env]
 "CXXFLAGS_x86_64-pc-windows-msvc" = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
 "CXXFLAGS_aarch64-pc-windows-msvc" = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
+
+# An 8 MB main-thread stack, the reserve macOS and Linux hand a process
+# anyway: a PE binary's default is 1 MB, and GPUI lays its element tree out
+# recursively on the main thread -- the connection form's depth overflowed
+# it intermittently, killing the app at startup with no panic to log.
+[target.'cfg(target_os = "windows")']
+rustflags = ["-C", "link-arg=/STACK:8388608"]

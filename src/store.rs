@@ -95,6 +95,11 @@ pub struct StoredProfile {
     /// for every other engine.
     #[serde(default)]
     pub srv: Option<bool>,
+    /// Oracle's connect-by: the database field is the SID when set, the
+    /// service name when absent, which is what every profile written before
+    /// the choice existed connects with.
+    #[serde(default)]
+    pub sid: Option<bool>,
     #[serde(default)]
     pub options: Option<String>,
     /// MongoDB's database to log in to, once Select Database has moved the
@@ -4392,6 +4397,7 @@ user = "shayan"
                 warehouse: None,
                 role: None,
                 srv: None,
+                sid: None,
                 options: None,
                 login_database: None,
                 aws_profile: None,
@@ -4471,6 +4477,7 @@ user = "shayan"
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -4638,6 +4645,7 @@ open_objects = []
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -5879,6 +5887,7 @@ folder = "Hot"
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -5985,6 +5994,7 @@ folder = "Hot"
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -6077,6 +6087,7 @@ folder = "Hot"
             warehouse: Some("COMPUTE_WH".into()),
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -6215,6 +6226,7 @@ open_objects = []
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -6393,6 +6405,7 @@ open_objects = []
                     warehouse: None,
                     role: None,
                     srv: None,
+                    sid: None,
                     options: None,
                     login_database: None,
                     aws_profile: None,
@@ -6452,6 +6465,7 @@ open_objects = []
                     warehouse: None,
                     role: None,
                     srv: None,
+                    sid: None,
                     options: None,
                     login_database: None,
                     aws_profile: None,
@@ -7435,6 +7449,7 @@ active = true
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -8099,6 +8114,7 @@ name = \"accounts\"
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,
@@ -8247,6 +8263,7 @@ name = \"accounts\"
             warehouse: None,
             role: None,
             srv: None,
+            sid: None,
             options: None,
             login_database: None,
             aws_profile: None,

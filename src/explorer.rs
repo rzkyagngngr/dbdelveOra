@@ -31,9 +31,12 @@ pub(crate) const RELATION_CATEGORIES: [(RelationKind, &str); 6] = [
     (RelationKind::Dictionary, "Dictionaries"),
 ];
 
-const ROUTINE_CATEGORIES: [(RoutineKind, &str); 2] = [
+const ROUTINE_CATEGORIES: [(RoutineKind, &str); 5] = [
     (RoutineKind::Function, "Functions"),
     (RoutineKind::Procedure, "Procedures"),
+    (RoutineKind::Package, "Packages"),
+    (RoutineKind::Trigger, "Triggers"),
+    (RoutineKind::Job, "Jobs"),
 ];
 
 /// The id of the sidebar's Files group, the profile's files and saved
@@ -264,6 +267,9 @@ impl ObjectKind {
             ObjectKind::Relation(RelationKind::Dictionary) => "dictionary",
             ObjectKind::Routine(RoutineKind::Function) => "function",
             ObjectKind::Routine(RoutineKind::Procedure) => "procedure",
+            ObjectKind::Routine(RoutineKind::Package) => "package",
+            ObjectKind::Routine(RoutineKind::Trigger) => "trigger",
+            ObjectKind::Routine(RoutineKind::Job) => "job",
             ObjectKind::Sequence => "sequence",
         }
     }
@@ -1455,8 +1461,15 @@ pub(crate) fn sql_preview(
     limit: Option<usize>,
     offset: usize,
 ) -> String {
+    // A table whose rows the grid may edit is read with its row id first, so
+    // the result names every row exactly; where the engine has none the read
+    // is the `*` it has always been.
+    let row_id = match spec.sql.row_id {
+        Some(row_id) => format!("{row_id}, "),
+        None => String::new(),
+    };
     let mut sql = format!(
-        "SELECT *{}",
+        "SELECT {row_id}*{}",
         from_where(&spec.qualified(schema, relation), filter)
     );
     let Some(limit) = limit else {
@@ -1484,6 +1497,10 @@ pub fn select_top_sql(engine: Engine, schema: &str, relation: &str) -> Option<St
                 SelectTop::Top => {
                     format!("SELECT TOP 100 * FROM {}", spec.qualified(schema, relation))
                 }
+                SelectTop::FetchFirst => format!(
+                    "SELECT * FROM {} FETCH FIRST 100 ROWS ONLY",
+                    spec.qualified(schema, relation)
+                ),
             }
         }
         Syntax::Mongo => mql::browse::find_preview(relation, "", Some(100), 0),

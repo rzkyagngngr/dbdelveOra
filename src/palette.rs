@@ -5401,6 +5401,9 @@ pub(crate) fn kind_label(kind: ObjectKind) -> &'static str {
         ObjectKind::Relation(RelationKind::Dictionary) => "dictionary",
         ObjectKind::Routine(RoutineKind::Function) => "function",
         ObjectKind::Routine(RoutineKind::Procedure) => "procedure",
+        ObjectKind::Routine(RoutineKind::Package) => "package",
+        ObjectKind::Routine(RoutineKind::Trigger) => "trigger",
+        ObjectKind::Routine(RoutineKind::Job) => "job",
         ObjectKind::Sequence => "sequence",
     }
 }
